@@ -3,6 +3,7 @@
 
 지금 있는 명령:
   render  값을 채운 결과를 화면에 출력한다. 클러스터에는 아무것도 보내지 않는다.
+  create  값을 채운 결과를 클러스터에 만든다. 이미 있는 학번이면 거절한다.
 """
 import argparse
 import base64
@@ -12,6 +13,10 @@ from pathlib import Path
 from string import Template
 
 import yaml
+from kubernetes import config, dynamic
+from kubernetes.client import ApiClient
+from kubernetes.client.rest import ApiException
+from kubernetes.dynamic.exceptions import ConflictError
 
 # 사용자가 고를 수 있는 OS 목록. image = 이미지 주소:커밋 번호, user = 로그인 계정 이름 (계획서 11장).
 # 이미지를 새로 만들면 여기의 커밋 번호를 바꾼다.
@@ -27,6 +32,7 @@ IMAGES = {
 }
 STORAGE_CLASS = "longhorn"                         # 사용자 볼륨의 StorageClass (계획서 7장)
 TEMPLATE_FILES = ["tenant.yaml", "workspace.yaml"]  # 순서대로 읽는다: 학생 공간 먼저, 그 안의 환경 다음
+FIELD_MANAGER = "tux-provisioner"                  # API 서버에 남는 이름: "이 값은 누가 정했는가"
 
 # 받아들이는 공개키 종류 (OpenSSH가 쓰는 이름)
 KEY_TYPES = {
@@ -118,26 +124,75 @@ def build_values(args):
     }
 
 
+def connect():
+    """신원 파일(KUBECONFIG 또는 ~/.kube/config)을 읽어 API 서버와 주고받을 준비를 한다."""
+    config.load_kube_config()
+    return dynamic.DynamicClient(ApiClient())
+
+
+def create(api, objects):
+    """객체들을 클러스터에 만든다. 이미 있는 학번이면 아무것도 바꾸지 않고 거절한다. 만든 객체 이름 목록을 돌려준다."""
+    namespace = next(obj for obj in objects if obj["kind"] == "Namespace")
+    name = namespace["metadata"]["name"]
+    namespaces = api.resources.get(api_version="v1", kind="Namespace")
+
+    # 1. Namespace는 "새로 만들기"로 보낸다. 같은 이름이 있으면 API 서버가 409로 거절한다.
+    try:
+        namespaces.create(body=namespace, field_manager=FIELD_MANAGER)
+    except ConflictError:
+        raise InputError("이미 있는 학번입니다. 아무것도 바꾸지 않았습니다") from None
+    done = [f"Namespace/{name}"]
+
+    # 2. 나머지는 Server-Side Apply로 보낸다 ("이 모양이 되게 해 달라").
+    try:
+        for obj in objects:
+            if obj is namespace:
+                continue
+            resource = api.resources.get(api_version=obj["apiVersion"], kind=obj["kind"])
+            api.server_side_apply(resource, body=obj, field_manager=FIELD_MANAGER)
+            done.append(f"{obj['kind']}/{obj['metadata']['name']}")
+    except BaseException:
+        # 3. 도중에 실패하면(Ctrl-C 포함) 이 실행이 방금 만든 Namespace를 지운다. 안에 만든 것도 함께 지워진다.
+        print(f"실패: {name}을(를) 다시 지웁니다", file=sys.stderr)
+        namespaces.delete(name=name)
+        raise
+    return done
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="tux-cloud 학생 환경 프로비저닝")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    p = commands.add_parser("render", help="값을 채운 결과를 출력한다 (클러스터에 보내지 않음)")
-    p.add_argument("--id", required=True, help="학번 (시험은 test)")
-    p.add_argument("--os", required=True, help=f"OS: {', '.join(IMAGES)}")
-    p.add_argument("--cpu", required=True, help="예: 500m")
-    p.add_argument("--memory", required=True, help="예: 1Gi")
-    p.add_argument("--storage", required=True, help="예: 10Gi")
-    p.add_argument("--key-file", required=True, help="SSH 공개키 파일 (.pub)")
-    p.add_argument("--templates", default="~/gitops-manifests/tenant-template", help="틀 폴더")
+    for command, text in [
+        ("render", "값을 채운 결과를 출력한다 (클러스터에 보내지 않음)"),
+        ("create", "값을 채운 결과를 클러스터에 만든다 (이미 있는 학번이면 거절)"),
+    ]:
+        p = commands.add_parser(command, help=text)   # 두 명령은 같은 값을 받는다
+        p.add_argument("--id", required=True, help="학번 (시험은 test)")
+        p.add_argument("--os", required=True, help=f"OS: {', '.join(IMAGES)}")
+        p.add_argument("--cpu", required=True, help="예: 500m")
+        p.add_argument("--memory", required=True, help="예: 1Gi")
+        p.add_argument("--storage", required=True, help="예: 10Gi")
+        p.add_argument("--key-file", required=True, help="SSH 공개키 파일 (.pub)")
+        p.add_argument("--templates", default="~/gitops-manifests/tenant-template", help="틀 폴더")
 
     args = parser.parse_args(argv)
     try:
         values = build_values(args)
         objects = render(Path(args.templates).expanduser(), values)
+        if args.command == "render":
+            yaml.safe_dump_all(objects, sys.stdout, sort_keys=False, allow_unicode=True)
+            return
+        for line in create(connect(), objects):
+            print(f"만듦: {line}")
+        print(f"로그인 계정: {IMAGES[args.os]['user']}")
     except InputError as error:
         sys.exit(f"입력 오류: {error}")
-    yaml.safe_dump_all(objects, sys.stdout, sort_keys=False, allow_unicode=True)
+    except config.ConfigException:
+        sys.exit("오류: 클러스터 신원 파일을 읽을 수 없습니다 (KUBECONFIG 또는 ~/.kube/config)")
+    except ApiException as error:   # API 서버가 요청을 거절함. 이유만 한 줄로 보여 준다
+        reason = error.summary() if hasattr(error, "summary") else error.reason
+        sys.exit(f"오류: API 서버가 거절했습니다 ({error.status}): {reason}")
 
 
 if __name__ == "__main__":

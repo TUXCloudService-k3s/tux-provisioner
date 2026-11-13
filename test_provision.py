@@ -1,7 +1,9 @@
 """provision.py 자체 확인. 실행: python test_provision.py  (클러스터와 틀 파일이 없어도 된다)"""
 import yaml
 
-from provision import InputError, check_user_id, clean_public_key, fill
+from kubernetes.dynamic.exceptions import ConflictError
+
+from provision import InputError, check_user_id, clean_public_key, create, fill
 
 GOOD_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA me@laptop"
 TEMPLATE = """
@@ -56,5 +58,51 @@ assert rejected(clean_public_key, "ssh-ed25519 not-base64!")
 assert check_user_id("test") == "test"
 for bad in ["", "Test", "a_b", "-a", "a-", "a.b", "a b", "a" * 58]:
     assert rejected(check_user_id, bad), bad
+
+
+# 6. create: 진짜 API 서버 대신, 무슨 요청을 받았는지 적어 두기만 하는 가짜를 넣어 순서를 본다
+class FakeApi:
+    def __init__(self, exists=False, fail_on=None):
+        self.exists, self.fail_on, self.calls = exists, fail_on, []
+        self.resources = self
+
+    def get(self, api_version, kind):          # api.resources.get(...) 흉내
+        return self
+
+    def create(self, body, field_manager):     # Namespace 새로 만들기 흉내
+        if self.exists:
+            raise ConflictError(type("E", (), {"status": 409, "reason": "", "body": "", "headers": {}})())
+        self.calls.append(("create", body["kind"]))
+
+    def server_side_apply(self, resource, body, field_manager):
+        if body["kind"] == self.fail_on:
+            raise RuntimeError("일부러 낸 실패")
+        self.calls.append(("apply", body["kind"]))
+
+    def delete(self, name):
+        self.calls.append(("delete", name))
+
+
+OBJECTS = [
+    {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "u-dev-x"}},
+    {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ssh", "namespace": "u-dev-x"}},
+    {"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "workspace", "namespace": "u-dev-x"}},
+]
+
+api = FakeApi()                                 # 정상: Namespace를 만들고 나머지를 순서대로 보낸다
+assert create(api, OBJECTS) == ["Namespace/u-dev-x", "Service/ssh", "StatefulSet/workspace"]
+assert api.calls == [("create", "Namespace"), ("apply", "Service"), ("apply", "StatefulSet")]
+
+api = FakeApi(exists=True)                      # 이미 있음: 거절하고, 아무 요청도 더 보내지 않는다 (지우지도 않는다)
+assert rejected(lambda objects: create(api, objects), OBJECTS)
+assert api.calls == []
+
+api = FakeApi(fail_on="StatefulSet")            # 도중 실패: 방금 만든 Namespace를 지운다
+try:
+    create(api, OBJECTS)
+    raise AssertionError("실패가 밖으로 전달되지 않음")
+except RuntimeError:
+    pass
+assert api.calls == [("create", "Namespace"), ("apply", "Service"), ("delete", "u-dev-x")]
 
 print("모든 확인 통과")

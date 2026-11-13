@@ -1,0 +1,3 @@
+# 이 프로젝트가 쓰는 Python 라이브러리와 버전. 설치: pip install -r requirements.txt
+# 쿠버네티스 Python 클라이언트 라이브러리. 앞자리 37 = 쿠버네티스 1.37과 짝 (계획서 12장)
+kubernetes==37.0.2

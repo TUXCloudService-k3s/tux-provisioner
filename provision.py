@@ -5,6 +5,7 @@
   render  값을 채운 결과를 화면에 출력한다. 클러스터에는 아무것도 보내지 않는다.
   create  값을 채운 결과를 클러스터에 만든다. 이미 있는 학번이면 거절한다.
   delete  학생 공간을 지운다. 컨테이너와 볼륨의 자료가 모두 사라지고 되살릴 수 없다.
+  status  학생 공간이 준비되었는지 보여 준다. 아무것도 바꾸지 않는다.
 """
 import argparse
 import base64
@@ -18,6 +19,7 @@ from kubernetes import config, dynamic
 from kubernetes.client import ApiClient
 from kubernetes.client.rest import ApiException
 from kubernetes.dynamic.exceptions import ConflictError, NotFoundError
+from kubernetes.utils import parse_quantity
 
 # 사용자가 고를 수 있는 OS 목록. image = 이미지 주소:커밋 번호, user = 로그인 계정 이름 (계획서 11장).
 # 이미지를 새로 만들면 여기의 커밋 번호를 바꾼다.
@@ -204,6 +206,52 @@ def update_key_lines(api, change):
     raise RuntimeError("키 목록을 고치지 못했습니다 (다른 변경과 계속 겹침)")
 
 
+def pod_request(spec, default=None):
+    """Pod 하나가 예약하는 (CPU, 메모리)를 쿠버네티스와 같은 방법으로 센다.
+
+    본 컨테이너들의 합과, 초기 컨테이너 중 가장 큰 것 가운데 큰 쪽이다 (초기 컨테이너는 먼저 실행되고 끝나므로).
+    default: 예약을 안 적은 컨테이너에 넣을 값 (LimitRange의 defaultRequest).
+    """
+    # ponytail: 계속 도는 초기 컨테이너(sidecar)와 Pod overhead는 세지 않는다. 그런 Pod가 생기면 여기에 더한다.
+    def one(container):
+        requests = (container.get("resources") or {}).get("requests") or {}
+        return [parse_quantity(requests.get(key) or (default or {}).get(key) or 0) for key in ("cpu", "memory")]
+
+    main = [one(c) for c in spec.get("containers") or []]
+    init = [one(c) for c in spec.get("initContainers") or []]
+    return tuple(max(sum(r[i] for r in main), max((r[i] for r in init), default=0)) for i in (0, 1))
+
+
+def check_capacity(api, objects):
+    """만들기 전에 확인한다: 크기가 최솟값 이상인가, 한 노드 안에 들어갈 자리가 있는가. 아무것도 바꾸지 않는다."""
+    limits = next(obj for obj in objects if obj["kind"] == "LimitRange")["spec"]["limits"][0]
+    spec = next(obj for obj in objects if obj["kind"] == "StatefulSet")["spec"]["template"]["spec"]
+
+    asked = spec["containers"][0]["resources"]["requests"]
+    if any(parse_quantity(asked[key]) < parse_quantity(limits["min"][key]) for key in ("cpu", "memory")):
+        raise InputError(f"최소 크기는 CPU {limits['min']['cpu']}, 메모리 {limits['min']['memory']}입니다")
+
+    need = pod_request(spec, limits.get("defaultRequest"))
+    nodes = api.resources.get(api_version="v1", kind="Node").get().to_dict()["items"]
+    pods = api.resources.get(api_version="v1", kind="Pod").get().to_dict()["items"]
+    free = {}
+    # ponytail: 노드의 taint는 보지 않는다 (지금 두 노드에 없음). taint를 쓰게 되면 여기서 걸러야 한다.
+    for node in nodes:
+        ready = any(c["type"] == "Ready" and c["status"] == "True" for c in node["status"].get("conditions") or [])
+        if node["spec"].get("unschedulable") or not ready:
+            continue                               # 새 Pod를 받지 않는 노드
+        name = node["metadata"]["name"]
+        used = [pod_request(pod["spec"]) for pod in pods
+                if pod["spec"].get("nodeName") == name and pod["status"].get("phase") not in ("Succeeded", "Failed")]
+        allocatable = node["status"]["allocatable"]   # 노드가 Pod에 내줄 수 있는 양
+        free[name] = (parse_quantity(allocatable["cpu"]) - sum(u[0] for u in used),
+                      parse_quantity(allocatable["memory"]) - sum(u[1] for u in used))
+    if not any(cpu >= need[0] and memory >= need[1] for cpu, memory in free.values()):
+        left = ", ".join(f"{name}: CPU {int(cpu * 1000)}m / 메모리 {int(memory / 2**20)}Mi"
+                         for name, (cpu, memory) in free.items())
+        raise InputError(f"한 노드 안에 이 크기가 들어갈 자리가 없습니다. 지금 남은 양 — {left}")
+
+
 def create(api, objects, public_key):
     """객체들을 클러스터에 만들고 jump host 키 목록에 한 줄을 더한다.
 
@@ -242,17 +290,44 @@ def create(api, objects, public_key):
     return done
 
 
-def find_space(api, user_id):
-    """지워도 되는 학생 공간인지 확인하고 (이름, 고유 번호)를 돌려준다. 아무것도 바꾸지 않는다."""
+def get_space(api, user_id):
+    """학번으로 학생 공간을 찾아 (이름, 내용)을 돌려준다. 이 서비스가 만든 공간이 아니면 거절한다."""
     name = f"u-dev-{check_user_id(user_id)}"       # 이름은 여기서 조립한다. Namespace 이름을 직접 받지 않는다
-    namespaces = api.resources.get(api_version="v1", kind="Namespace")
     try:
-        space = namespaces.get(name=name).to_dict()
+        space = api.resources.get(api_version="v1", kind="Namespace").get(name=name).to_dict()
     except NotFoundError:
         raise InputError("없는 학번입니다") from None
     labels = space["metadata"].get("labels") or {}
     if labels.get(MANAGED_LABEL[0]) != MANAGED_LABEL[1]:
-        raise InputError("이 서비스가 만든 공간이 아니어서 지우지 않습니다")
+        raise InputError("이 서비스가 만든 공간이 아닙니다")
+    return name, space
+
+
+def status(api, user_id):
+    """학생 공간의 상태를 (이름, 상태 글, 로그인 계정)으로 돌려준다. 아무것도 바꾸지 않는다."""
+    name, space = get_space(api, user_id)
+    if space.get("status", {}).get("phase") == "Terminating":
+        return name, "지우는 중", None
+    try:   # StatefulSet workspace의 Pod 이름은 항상 workspace-0
+        pod = api.resources.get(api_version="v1", kind="Pod").get(name="workspace-0", namespace=name).to_dict()
+    except NotFoundError:
+        return name, "만드는 중 (컨테이너가 아직 없습니다)", None
+    # ponytail: 표에 없는 옛 이미지면 계정을 모른다. 이미지 꼬리표를 바꾸기 시작하면 계정 이름을 공간에 적어 둔다.
+    image = pod["spec"]["containers"][0]["image"]
+    user = next((entry["user"] for entry in IMAGES.values() if entry["image"] == image), None)
+    conditions = {c["type"]: c for c in pod.get("status", {}).get("conditions") or []}
+    if conditions.get("Ready", {}).get("status") == "True":
+        text = "준비됨"
+    elif conditions.get("PodScheduled", {}).get("reason") == "Unschedulable":
+        text = "대기 중: 노드에 자리가 없습니다"
+    else:
+        text = "준비 중 (처음 시작할 때는 2–3분 걸립니다)"
+    return name, text, user
+
+
+def find_space(api, user_id):
+    """지워도 되는 학생 공간인지 확인하고 (이름, 고유 번호)를 돌려준다. 아무것도 바꾸지 않는다."""
+    name, space = get_space(api, user_id)
     if space.get("status", {}).get("phase") == "Terminating":
         raise InputError("이미 지우는 중입니다")
     return name, space["metadata"]["uid"]
@@ -271,6 +346,9 @@ def delete_space(api, name, uid):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="tux-cloud 학생 환경 프로비저닝")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    p = commands.add_parser("status", help="학생 공간이 준비되었는지 보여 준다")
+    p.add_argument("--id", required=True, help="학번")
 
     p = commands.add_parser("delete", help="학생 공간을 지운다 (자료가 모두 사라짐)")
     p.add_argument("--id", required=True, help="학번")
@@ -291,6 +369,12 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "status":
+            name, text, user = status(connect(), args.id)
+            print(f"상태: {text}")
+            print(f"접속 목적지: {destination(name).removesuffix(':22')}  (jump host를 거쳐서)")
+            print(f"로그인 계정: {user or '알 수 없음'}")
+            return
         if args.command == "delete":
             api = connect()
             name, uid = find_space(api, args.id)
@@ -310,10 +394,12 @@ def main(argv=None):
         if args.command == "render":
             yaml.safe_dump_all(objects, sys.stdout, sort_keys=False, allow_unicode=True)
             return
-        for line in create(connect(), objects, values["SSH_PUBLIC_KEY"]):
+        api = connect()
+        check_capacity(api, objects)
+        for line in create(api, objects, values["SSH_PUBLIC_KEY"]):
             print(f"만듦: {line}")
         print(f"로그인 계정: {IMAGES[args.os]['user']}")
-        print("jump host가 새 키 줄을 읽기까지 1분쯤 걸릴 수 있습니다")
+        print(f"준비까지 2–3분 걸립니다. 확인: provision.py status --id {args.id}")
     except InputError as error:
         sys.exit(f"입력 오류: {error}")
     except config.ConfigException:

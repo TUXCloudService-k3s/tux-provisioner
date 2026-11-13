@@ -3,8 +3,8 @@ import yaml
 
 from kubernetes.dynamic.exceptions import ConflictError, NotFoundError
 
-from provision import (InputError, add_destination, check_user_id, clean_public_key, create, delete_space, destination,
-                       fill, find_space, remove_destination)
+from provision import (IMAGES, InputError, add_destination, check_capacity, check_user_id, clean_public_key, create,
+                       delete_space, destination, fill, find_space, pod_request, remove_destination, status)
 
 GOOD_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA me@laptop"
 TEMPLATE = """
@@ -80,45 +80,63 @@ manual = "# 손으로 쓴 줄\nssh-ed25519 AAAAother no-options\n"   # 우리 �
 assert remove_destination(add_destination(manual, KEY_A, D1), D1) == manual
 
 
-# 7. create·delete: 진짜 API 서버 대신, 받은 요청을 적어 두기만 하는 가짜를 넣어 순서를 본다
+# 7. 가짜 클러스터: 진짜 API 서버 대신, 받은 요청을 적어 두기만 한다
 def api_error(kind, status):
     return kind(type("E", (), {"status": status, "reason": "", "body": "", "headers": {}})())
 
 
+def answer(data):
+    return type("R", (), {"to_dict": lambda self: data})()
+
+
 class FakeCluster:
-    """spaces = {이름: (표시, 상태)}, keys = 키 목록 글, fail_on = 이 종류를 보낼 때 일부러 실패"""
-    def __init__(self, spaces=None, keys="", fail_on=None):
+    """spaces = {이름: (표시, 상태)}, keys = 키 목록 글, fail_on = 이 종류를 보낼 때 일부러 실패,
+    nodes·pods = 목록 조회에 돌려줄 것, pod = 학생 공간의 workspace-0"""
+    def __init__(self, spaces=None, keys="", fail_on=None, nodes=(), pods=(), pod=None):
         self.spaces, self.keys, self.fail_on, self.calls = dict(spaces or {}), keys, fail_on, []
+        self.nodes, self.pods, self.pod = list(nodes), list(pods), pod
         self.resources = self
 
-    def get(self, api_version=None, kind=None, name=None, namespace=None):
-        if name is None:                       # api.resources.get(...): 창구를 달라
-            return self
-        if name == "jump-host-authorized-keys":
-            data = {"metadata": {"name": name, "resourceVersion": "1"}, "data": {"jump": self.keys}}
-        elif name in self.spaces:
-            labels, phase = self.spaces[name]
-            data = {"metadata": {"name": name, "uid": f"uid-{name}", "labels": labels}, "status": {"phase": phase}}
-        else:
-            raise api_error(NotFoundError, 404)
-        return type("R", (), {"to_dict": lambda self: data})()
-
-    def create(self, body, field_manager):     # Namespace 새로 만들기
-        if body["metadata"]["name"] in self.spaces:
-            raise api_error(ConflictError, 409)
-        self.calls.append(("create", body["kind"]))
+    def get(self, api_version, kind):          # api.resources.get(...): 그 종류의 창구를 돌려준다
+        return FakeResource(self, kind)
 
     def server_side_apply(self, resource, body, field_manager):
         if body["kind"] == self.fail_on:
             raise RuntimeError("일부러 낸 실패")
         self.calls.append(("apply", body["kind"]))
 
+
+class FakeResource:
+    def __init__(self, cluster, kind):
+        self.c, self.kind = cluster, kind
+
+    def get(self, name=None, namespace=None):
+        c = self.c
+        if self.kind == "Node":
+            return answer({"items": c.nodes})
+        if self.kind == "Pod" and name is None:
+            return answer({"items": c.pods})
+        if self.kind == "Pod" and c.pod is not None:
+            return answer(c.pod)
+        if self.kind == "ConfigMap":
+            return answer({"metadata": {"name": name, "resourceVersion": "1"}, "data": {"jump": c.keys}})
+        if self.kind == "Namespace" and name in c.spaces:
+            labels, phase = c.spaces[name]
+            return answer({"metadata": {"name": name, "uid": f"uid-{name}", "labels": labels},
+                           "status": {"phase": phase}})
+        raise api_error(NotFoundError, 404)
+
+    def create(self, body, field_manager):     # Namespace 새로 만들기
+        if body["metadata"]["name"] in self.c.spaces:
+            raise api_error(ConflictError, 409)
+        self.c.calls.append(("create", body["kind"]))
+
     def replace(self, body, namespace):        # 키 목록 저장
-        self.keys = body["data"]["jump"]
-        self.calls.append(("keys", self.keys.count("\n")))
+        self.c.keys = body["data"]["jump"]
+        self.c.calls.append(("keys", self.c.keys.count("\n")))
 
     def delete(self, name, body=None):
-        self.calls.append(("delete", name, body and body["preconditions"]["uid"]))
+        self.c.calls.append(("delete", name, body and body["preconditions"]["uid"]))
 
 
 MANAGED = {"app.kubernetes.io/managed-by": "tux-provisioner"}
@@ -129,7 +147,8 @@ OBJECTS = [
 ]
 DX = destination("u-dev-x")
 
-api = FakeCluster()                             # 정상: 공간 → 나머지 → 키 줄 순서
+# 8. create: 공간 → 나머지 → 키 줄 순서
+api = FakeCluster()
 assert create(api, OBJECTS, KEY_A)[-1] == f"jump host 키 줄 → {DX}"
 assert api.calls == [("create", "Namespace"), ("apply", "Service"), ("apply", "StatefulSet"), ("keys", 1)]
 assert api.keys == f'restrict,port-forwarding,permitopen="{DX}" {KEY_A}\n'
@@ -147,7 +166,8 @@ except RuntimeError:
 assert api.calls == [("create", "Namespace"), ("apply", "Service"), ("delete", "u-dev-x", None)]
 assert api.keys == ""
 
-api = FakeCluster(spaces={                      # delete: 관리 표시가 있는 학생 공간만
+# 9. delete: 관리 표시가 있는 학생 공간만
+api = FakeCluster(spaces={
     "u-dev-a": (MANAGED, "Active"),
     "u-dev-b": (None, "Active"),                # 표시 없음: 손으로 만든 공간
     "u-dev-c": (MANAGED, "Terminating"),
@@ -159,5 +179,68 @@ assert api.calls == []                          # 확인만으로는 아무것�
 delete_space(api, *find_space(api, "a"))
 assert api.calls == [("keys", 1), ("delete", "u-dev-a", "uid-u-dev-a")]   # 키 줄을 먼저 빼고, 확인한 그 공간만 지운다
 assert api.keys == f'restrict,port-forwarding,permitopen="{D1}" {KEY_B}\n'  # 남의 줄은 그대로
+
+
+# 10. 예약량 세기: 본 컨테이너의 합과 초기 컨테이너 중 큰 쪽
+def box(cpu=None, memory=None):
+    requests = {k: v for k, v in (("cpu", cpu), ("memory", memory)) if v}
+    return {"resources": {"requests": requests}} if requests else {}
+
+
+assert pod_request({"containers": [box("250m", "512Mi"), box("250m", "512Mi")]}) == (0.5, 2**30)
+assert pod_request({"containers": [box("250m", "512Mi")], "initContainers": [box("1", "256Mi")]}) == (1, 2**29)
+assert pod_request({"containers": [box("500m", "1Gi")], "initContainers": [box()]},
+                   {"cpu": "250m", "memory": "512Mi"}) == (0.5, 2**30)   # 안 적은 컨테이너는 기본값으로
+
+
+# 11. 크기 확인: 최솟값, 그리고 "한 노드 안에" 들어가는가
+def node(name, cpu, memory, ready="True", unschedulable=False):
+    return {"metadata": {"name": name}, "spec": {"unschedulable": unschedulable},
+            "status": {"allocatable": {"cpu": cpu, "memory": memory},
+                       "conditions": [{"type": "Ready", "status": ready}]}}
+
+
+def running(node_name, cpu, memory, phase="Running"):
+    return {"spec": {"nodeName": node_name, "containers": [box(cpu, memory)]}, "status": {"phase": phase}}
+
+
+def asking(cpu, memory):
+    return [
+        {"kind": "LimitRange", "spec": {"limits": [{"min": {"cpu": "250m", "memory": "512Mi"},
+                                                    "defaultRequest": {"cpu": "250m", "memory": "512Mi"}}]}},
+        {"kind": "StatefulSet", "spec": {"template": {"spec": {
+            "initContainers": [box()], "containers": [box(cpu, memory)]}}}},
+    ]
+
+
+def fits(api, cpu, memory):
+    return not rejected(lambda objects: check_capacity(api, objects), asking(cpu, memory))
+
+
+api = FakeCluster(nodes=[node("n1", "2", "4Gi"), node("n2", "2", "4Gi")],
+                  pods=[running("n1", "1500m", "1Gi"), running("n2", "500m", "3584Mi"),
+                        running("n2", "1", "3Gi", phase="Succeeded")])     # 끝난 Pod는 세지 않는다
+assert fits(api, "500m", "512Mi")               # n1에 CPU 500m, n2에 메모리 512Mi가 딱 남음
+assert fits(api, "1500m", "512Mi")              # n2에 들어감
+assert not fits(api, "1", "1Gi")                # CPU는 n2에, 메모리는 n1에만 남음: 한 노드 안에는 안 들어감
+assert not fits(api, "100m", "512Mi")           # 최솟값보다 작음
+assert not fits(FakeCluster(nodes=[node("n1", "2", "4Gi", ready="False"),
+                                   node("n2", "2", "4Gi", unschedulable=True)]), "250m", "512Mi")  # 받는 노드가 없음
+
+# 12. status: 상태를 글로
+SPACE = {"u-dev-a": (MANAGED, "Active")}
+
+
+def pod(conditions):
+    return {"spec": {"containers": [{"image": IMAGES["rocky-10"]["image"]}]}, "status": {"conditions": conditions}}
+
+
+assert status(FakeCluster(spaces=SPACE), "a") == ("u-dev-a", "만드는 중 (컨테이너가 아직 없습니다)", None)
+assert status(FakeCluster(spaces=SPACE, pod=pod([{"type": "Ready", "status": "True"}])), "a")[1:] == ("준비됨", "rocky")
+assert status(FakeCluster(spaces=SPACE, pod=pod([{"type": "Ready", "status": "False"}])), "a")[1].startswith("준비 중")
+assert status(FakeCluster(spaces=SPACE, pod=pod(
+    [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}])), "a")[1].startswith("대기 중")
+assert status(FakeCluster(spaces={"u-dev-a": (MANAGED, "Terminating")}), "a")[1] == "지우는 중"
+assert rejected(lambda value: status(FakeCluster(spaces={"u-dev-b": (None, "Active")}), value), "b")
 
 print("모든 확인 통과")

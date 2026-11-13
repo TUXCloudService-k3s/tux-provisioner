@@ -3,7 +3,8 @@ import yaml
 
 from kubernetes.dynamic.exceptions import ConflictError, NotFoundError
 
-from provision import InputError, check_user_id, clean_public_key, create, delete_space, fill, find_space
+from provision import (InputError, add_destination, check_user_id, clean_public_key, create, delete_space, destination,
+                       fill, find_space, remove_destination)
 
 GOOD_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA me@laptop"
 TEMPLATE = """
@@ -60,18 +61,51 @@ for bad in ["", "Test", "a_b", "-a", "a-", "a.b", "a b", "a" * 58]:
     assert rejected(check_user_id, bad), bad
 
 
-# 6. create: 진짜 API 서버 대신, 무슨 요청을 받았는지 적어 두기만 하는 가짜를 넣어 순서를 본다
-class FakeApi:
-    def __init__(self, exists=False, fail_on=None):
-        self.exists, self.fail_on, self.calls = exists, fail_on, []
+# 6. 키 목록 글 고치기 (jump host의 authorized_keys). 클러스터 없이 글만 본다
+KEY_A, KEY_B = "ssh-ed25519 AAAAkeyA", "ssh-ed25519 AAAAkeyB"
+D1, D2 = destination("u-dev-1"), destination("u-dev-2")
+assert D1 == "ssh.u-dev-1.svc.cluster.local:22"
+
+text = add_destination("", KEY_A, D1)                       # 빈 목록에 첫 줄
+assert text == f'restrict,port-forwarding,permitopen="{D1}" {KEY_A}\n'
+text = add_destination(text, KEY_B, D2)                     # 다른 키는 새 줄
+assert text.count("\n") == 2
+text = add_destination(text, KEY_A, D2)                     # 이미 있는 키: 같은 줄에 모으고, D2의 옛 주인(KEY_B)에서는 뺀다
+assert text == f'restrict,port-forwarding,permitopen="{D1}",permitopen="{D2}" {KEY_A}\n'
+assert add_destination(text, KEY_A, D2) == text             # 같은 일을 두 번 해도 그대로
+text = remove_destination(text, D1)                         # 하나를 빼면 줄은 남고
+assert text == f'restrict,port-forwarding,permitopen="{D2}" {KEY_A}\n'
+assert remove_destination(text, D2) == ""                   # 마지막을 빼면 줄째로 사라진다 (허용 없는 줄을 남기지 않는다)
+manual = "# 손으로 쓴 줄\nssh-ed25519 AAAAother no-options\n"   # 우리 모양이 아닌 줄은 글자 그대로 둔다
+assert remove_destination(add_destination(manual, KEY_A, D1), D1) == manual
+
+
+# 7. create·delete: 진짜 API 서버 대신, 받은 요청을 적어 두기만 하는 가짜를 넣어 순서를 본다
+def api_error(kind, status):
+    return kind(type("E", (), {"status": status, "reason": "", "body": "", "headers": {}})())
+
+
+class FakeCluster:
+    """spaces = {이름: (표시, 상태)}, keys = 키 목록 글, fail_on = 이 종류를 보낼 때 일부러 실패"""
+    def __init__(self, spaces=None, keys="", fail_on=None):
+        self.spaces, self.keys, self.fail_on, self.calls = dict(spaces or {}), keys, fail_on, []
         self.resources = self
 
-    def get(self, api_version, kind):          # api.resources.get(...) 흉내
-        return self
+    def get(self, api_version=None, kind=None, name=None, namespace=None):
+        if name is None:                       # api.resources.get(...): 창구를 달라
+            return self
+        if name == "jump-host-authorized-keys":
+            data = {"metadata": {"name": name, "resourceVersion": "1"}, "data": {"jump": self.keys}}
+        elif name in self.spaces:
+            labels, phase = self.spaces[name]
+            data = {"metadata": {"name": name, "uid": f"uid-{name}", "labels": labels}, "status": {"phase": phase}}
+        else:
+            raise api_error(NotFoundError, 404)
+        return type("R", (), {"to_dict": lambda self: data})()
 
-    def create(self, body, field_manager):     # Namespace 새로 만들기 흉내
-        if self.exists:
-            raise ConflictError(type("E", (), {"status": 409, "reason": "", "body": "", "headers": {}})())
+    def create(self, body, field_manager):     # Namespace 새로 만들기
+        if body["metadata"]["name"] in self.spaces:
+            raise api_error(ConflictError, 409)
         self.calls.append(("create", body["kind"]))
 
     def server_side_apply(self, resource, body, field_manager):
@@ -79,64 +113,51 @@ class FakeApi:
             raise RuntimeError("일부러 낸 실패")
         self.calls.append(("apply", body["kind"]))
 
-    def delete(self, name):
-        self.calls.append(("delete", name))
+    def replace(self, body, namespace):        # 키 목록 저장
+        self.keys = body["data"]["jump"]
+        self.calls.append(("keys", self.keys.count("\n")))
+
+    def delete(self, name, body=None):
+        self.calls.append(("delete", name, body and body["preconditions"]["uid"]))
 
 
+MANAGED = {"app.kubernetes.io/managed-by": "tux-provisioner"}
 OBJECTS = [
     {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "u-dev-x"}},
     {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ssh", "namespace": "u-dev-x"}},
     {"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "workspace", "namespace": "u-dev-x"}},
 ]
+DX = destination("u-dev-x")
 
-api = FakeApi()                                 # 정상: Namespace를 만들고 나머지를 순서대로 보낸다
-assert create(api, OBJECTS) == ["Namespace/u-dev-x", "Service/ssh", "StatefulSet/workspace"]
-assert api.calls == [("create", "Namespace"), ("apply", "Service"), ("apply", "StatefulSet")]
+api = FakeCluster()                             # 정상: 공간 → 나머지 → 키 줄 순서
+assert create(api, OBJECTS, KEY_A)[-1] == f"jump host 키 줄 → {DX}"
+assert api.calls == [("create", "Namespace"), ("apply", "Service"), ("apply", "StatefulSet"), ("keys", 1)]
+assert api.keys == f'restrict,port-forwarding,permitopen="{DX}" {KEY_A}\n'
 
-api = FakeApi(exists=True)                      # 이미 있음: 거절하고, 아무 요청도 더 보내지 않는다 (지우지도 않는다)
-assert rejected(lambda objects: create(api, objects), OBJECTS)
-assert api.calls == []
+api = FakeCluster(spaces={"u-dev-x": (MANAGED, "Active")}, keys="그대로\n")   # 이미 있음: 거절, 아무 요청도 없음
+assert rejected(lambda objects: create(api, objects, KEY_A), OBJECTS)
+assert api.calls == [] and api.keys == "그대로\n"
 
-api = FakeApi(fail_on="StatefulSet")            # 도중 실패: 방금 만든 Namespace를 지운다
+api = FakeCluster(fail_on="StatefulSet")        # 도중 실패: 방금 만든 공간을 지우고, 키 줄은 남기지 않는다
 try:
-    create(api, OBJECTS)
+    create(api, OBJECTS, KEY_A)
     raise AssertionError("실패가 밖으로 전달되지 않음")
 except RuntimeError:
     pass
-assert api.calls == [("create", "Namespace"), ("apply", "Service"), ("delete", "u-dev-x")]
+assert api.calls == [("create", "Namespace"), ("apply", "Service"), ("delete", "u-dev-x", None)]
+assert api.keys == ""
 
-
-# 7. delete: 관리 표시가 있는 학생 공간만 지운다
-class FakeSpaces:
-    """Namespace 창구 흉내. spaces = {이름: (표시, 상태)}"""
-    def __init__(self, spaces):
-        self.spaces, self.deleted = spaces, []
-        self.resources = self
-
-    def get(self, name=None, **kind):          # api.resources.get(...)과 namespaces.get(name=...) 둘 다 흉내
-        if name is None:
-            return self
-        if name not in self.spaces:
-            raise NotFoundError(type("E", (), {"status": 404, "reason": "", "body": "", "headers": {}})())
-        labels, phase = self.spaces[name]
-        data = {"metadata": {"name": name, "uid": f"uid-{name}", "labels": labels}, "status": {"phase": phase}}
-        return type("R", (), {"to_dict": lambda self: data})()
-
-    def delete(self, name, body):
-        self.deleted.append((name, body["preconditions"]["uid"]))
-
-
-MANAGED = {"app.kubernetes.io/managed-by": "tux-provisioner"}
-api = FakeSpaces({
+api = FakeCluster(spaces={                      # delete: 관리 표시가 있는 학생 공간만
     "u-dev-a": (MANAGED, "Active"),
-    "u-dev-b": (None, "Active"),               # 표시 없음: 손으로 만든 공간
+    "u-dev-b": (None, "Active"),                # 표시 없음: 손으로 만든 공간
     "u-dev-c": (MANAGED, "Terminating"),
-})
+}, keys=add_destination(add_destination("", KEY_A, destination("u-dev-a")), KEY_B, D1))
 assert find_space(api, "a") == ("u-dev-a", "uid-u-dev-a")
 for user_id in ["b", "c", "none", "../kube-system", "kube-system"]:
     assert rejected(lambda value: find_space(api, value), user_id), user_id
-assert api.deleted == []                       # 확인만으로는 아무것도 지우지 않는다
+assert api.calls == []                          # 확인만으로는 아무것도 바꾸지 않는다
 delete_space(api, *find_space(api, "a"))
-assert api.deleted == [("u-dev-a", "uid-u-dev-a")]   # 확인한 그 공간(고유 번호)만 지운다
+assert api.calls == [("keys", 1), ("delete", "u-dev-a", "uid-u-dev-a")]   # 키 줄을 먼저 빼고, 확인한 그 공간만 지운다
+assert api.keys == f'restrict,port-forwarding,permitopen="{D1}" {KEY_B}\n'  # 남의 줄은 그대로
 
 print("모든 확인 통과")

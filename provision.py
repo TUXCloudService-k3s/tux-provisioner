@@ -36,6 +36,10 @@ TEMPLATE_FILES = ["tenant.yaml", "workspace.yaml"]  # 순서대로 읽는다: �
 FIELD_MANAGER = "tux-provisioner"                  # API 서버에 남는 이름: "이 값은 누가 정했는가"
 MANAGED_LABEL = ("app.kubernetes.io/managed-by", "tux-provisioner")  # 틀이 학생 공간에 붙이는 관리 표시
 
+# jump host의 키 목록 (계획서 10장): ConfigMap tux-dev/jump-host-authorized-keys의 jump 칸, 한 줄에 공개키 하나.
+JUMP_NAMESPACE, JUMP_CONFIGMAP, JUMP_ENTRY = "tux-dev", "jump-host-authorized-keys", "jump"
+KEY_LINE_OPTIONS = "restrict,port-forwarding"      # 줄마다 거는 제한: 연결 전달만 허용
+
 # 받아들이는 공개키 종류 (OpenSSH가 쓰는 이름)
 KEY_TYPES = {
     "ssh-ed25519",
@@ -132,8 +136,79 @@ def connect():
     return dynamic.DynamicClient(ApiClient())
 
 
-def create(api, objects):
-    """객체들을 클러스터에 만든다. 이미 있는 학번이면 아무것도 바꾸지 않고 거절한다. 만든 객체 이름 목록을 돌려준다."""
+def destination(space_name):
+    """jump host가 이 공간으로 넘겨도 되는 목적지. 틀의 Service ssh(22번)를 가리킨다."""
+    return f"ssh.{space_name}.svc.cluster.local:22"
+
+
+def split_key_line(line):
+    """키 목록의 한 줄을 (목적지 목록, 공개키)로 나눈다. 우리가 쓰는 모양이 아니면 None (그 줄은 건드리지 않는다)."""
+    parts = line.split()
+    if len(parts) < 3 or "permitopen=" not in parts[0]:
+        return None
+    return re.findall(r'permitopen="([^"]+)"', parts[0]), f"{parts[1]} {parts[2]}"
+
+
+def join_key_line(destinations, public_key):
+    opens = ",".join(f'permitopen="{d}"' for d in destinations)
+    return f"{KEY_LINE_OPTIONS},{opens} {public_key}"
+
+
+def remove_destination(text, dest):
+    """키 목록 글에서 dest로 가는 허용을 모두 뺀다. 허용이 하나도 안 남은 줄은 줄째로 지운다."""
+    lines = []
+    for line in text.splitlines():
+        parsed = split_key_line(line)
+        if parsed is None or dest not in parsed[0]:
+            lines.append(line)                     # 관계없는 줄은 글자 그대로 둔다
+            continue
+        rest = [d for d in parsed[0] if d != dest]
+        if rest:
+            lines.append(join_key_line(rest, parsed[1]))
+    return "".join(line + "\n" for line in lines)
+
+
+def add_destination(text, public_key, dest):
+    """키 목록 글에 'public_key는 dest로 갈 수 있다'를 더한다. 같은 키의 줄이 있으면 그 줄에 더한다.
+
+    같은 키가 두 줄이면 sshd는 첫 줄의 제한만 쓰므로(계획서 11장) 한 줄에 모은다.
+    """
+    lines, found = [], False
+    for line in remove_destination(text, dest).splitlines():   # 이 목적지의 옛 허용(이전 주인)을 먼저 뺀다
+        parsed = split_key_line(line)
+        if parsed is not None and parsed[1] == public_key and not found:
+            line, found = join_key_line(parsed[0] + [dest], public_key), True
+        lines.append(line)
+    if not found:
+        lines.append(join_key_line([dest], public_key))
+    return "".join(line + "\n" for line in lines)
+
+
+def update_key_lines(api, change):
+    """키 목록을 읽어 change(옛 글) → 새 글로 바꿔 저장한다. 그 사이 다른 누가 고쳤으면 다시 읽어서 한다."""
+    configmaps = api.resources.get(api_version="v1", kind="ConfigMap")
+    for _ in range(5):
+        current = configmaps.get(name=JUMP_CONFIGMAP, namespace=JUMP_NAMESPACE).to_dict()
+        data = current.get("data") or {}
+        old = data.get(JUMP_ENTRY, "")
+        new = change(old)
+        if new == old:
+            return
+        current["data"] = {**data, JUMP_ENTRY: new}
+        try:
+            # 읽을 때의 판 번호(resourceVersion)가 함께 간다. 그 사이 바뀌었으면 API 서버가 409로 거절한다.
+            configmaps.replace(body=current, namespace=JUMP_NAMESPACE)
+            return
+        except ConflictError:
+            continue
+    raise RuntimeError("키 목록을 고치지 못했습니다 (다른 변경과 계속 겹침)")
+
+
+def create(api, objects, public_key):
+    """객체들을 클러스터에 만들고 jump host 키 목록에 한 줄을 더한다.
+
+    이미 있는 학번이면 아무것도 바꾸지 않고 거절한다. 만든 것의 이름 목록을 돌려준다.
+    """
     namespace = next(obj for obj in objects if obj["kind"] == "Namespace")
     name = namespace["metadata"]["name"]
     namespaces = api.resources.get(api_version="v1", kind="Namespace")
@@ -153,10 +228,16 @@ def create(api, objects):
             resource = api.resources.get(api_version=obj["apiVersion"], kind=obj["kind"])
             api.server_side_apply(resource, body=obj, field_manager=FIELD_MANAGER)
             done.append(f"{obj['kind']}/{obj['metadata']['name']}")
+        # 3. jump host 키 목록에 "이 공개키는 이 공간의 SSH로 갈 수 있다"를 더한다.
+        update_key_lines(api, lambda text: add_destination(text, public_key, destination(name)))
+        done.append(f"jump host 키 줄 → {destination(name)}")
     except BaseException:
-        # 3. 도중에 실패하면(Ctrl-C 포함) 이 실행이 방금 만든 Namespace를 지운다. 안에 만든 것도 함께 지워진다.
+        # 4. 도중에 실패하면(Ctrl-C 포함) 이 실행이 방금 만든 Namespace를 지운다. 안에 만든 것도 함께 지워진다.
         print(f"실패: {name}을(를) 다시 지웁니다", file=sys.stderr)
-        namespaces.delete(name=name)
+        try:                                       # 키 줄이 이미 들어갔을 수 있으므로 먼저 뺀다
+            update_key_lines(api, lambda text: remove_destination(text, destination(name)))
+        finally:
+            namespaces.delete(name=name)           # 키 줄 정리가 실패해도 공간은 지운다
         raise
     return done
 
@@ -179,6 +260,8 @@ def find_space(api, user_id):
 
 def delete_space(api, name, uid):
     """확인한 바로 그 공간을 지운다. 안의 컨테이너·볼륨 요청도 함께 지워진다."""
+    # 키 줄을 먼저 뺀다. 공간만 지워지고 키 줄이 남으면, 같은 학번을 다음에 받은 사람의 공간에 옛 키가 통한다.
+    update_key_lines(api, lambda text: remove_destination(text, destination(name)))
     namespaces = api.resources.get(api_version="v1", kind="Namespace")
     # preconditions.uid: 확인한 뒤 같은 이름의 다른 공간으로 바뀌었다면 API 서버가 거절한다
     options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid}}
@@ -227,9 +310,10 @@ def main(argv=None):
         if args.command == "render":
             yaml.safe_dump_all(objects, sys.stdout, sort_keys=False, allow_unicode=True)
             return
-        for line in create(connect(), objects):
+        for line in create(connect(), objects, values["SSH_PUBLIC_KEY"]):
             print(f"만듦: {line}")
         print(f"로그인 계정: {IMAGES[args.os]['user']}")
+        print("jump host가 새 키 줄을 읽기까지 1분쯤 걸릴 수 있습니다")
     except InputError as error:
         sys.exit(f"입력 오류: {error}")
     except config.ConfigException:

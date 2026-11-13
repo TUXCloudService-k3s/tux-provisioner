@@ -1,0 +1,82 @@
+# 학생 공간 틀. provision.py가 읽어 USER_ID 자리에 학번을 채운 뒤 보낸다. 그대로 apply 하지 않는다.
+# 코드와 같은 이미지에 구워진다 (계획서 12장 "틀 받는 방법", 이전 위치 gitops-manifests/tenant-template).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: u-dev-${USER_ID}
+  labels:
+    app.kubernetes.io/managed-by: tux-provisioner   # 학생 공간만 골라 찾는 표시
+    pod-security.kubernetes.io/enforce: baseline     # Pod Security: baseline 위반 Pod 거부
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: tenant-defaults
+  namespace: u-dev-${USER_ID}
+spec:
+  limits:
+  - type: Container
+    min:                 # 이보다 작은 요청은 403
+      cpu: 250m
+      memory: 512Mi
+    defaultRequest:      # requests를 안 적은 컨테이너에 넣는 값
+      cpu: 250m
+      memory: 512Mi
+    default:             # limits를 안 적은 컨테이너에 넣는 값 (메모리만, CPU limit 없음)
+      memory: 512Mi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: default
+  namespace: u-dev-${USER_ID}
+automountServiceAccountToken: false   # 학생 Pod에 API 토큰을 넣지 않는다
+---
+# 학생 공간 네트워크 규칙 (계획서 10장 3번). 이 공간의 모든 Pod에 걸린다.
+# 받는 것: 같은 공간, jump host → 2222.  보내는 것: 같은 공간, DNS, 인터넷(사설 주소 제외).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tenant-network
+  namespace: u-dev-${USER_ID}
+spec:
+  podSelector: {}            # 이 공간의 모든 Pod
+  policyTypes:               # 두 방향 모두 "목록에 있는 것만 허용"으로 바꾼다
+  - Ingress
+  - Egress
+  ingress:
+  - from:                    # ① 같은 공간의 Pod
+    - podSelector: {}
+  - from:                    # ② tux-dev의 jump host (한 항목 안의 두 조건은 "그리고")
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: tux-dev
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: jump-host
+    ports:
+    - protocol: TCP
+      port: 2222             # 학생 컨테이너 안의 SSH 포트
+  egress:
+  - to:                      # ① 같은 공간의 Pod
+    - podSelector: {}
+  - to:                      # ② 이름 찾기 서버 (CoreDNS)
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+  - to:                      # ③ 인터넷 = 모든 주소에서 사설 주소를 뺀 곳
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except:
+        - 10.0.0.0/8         # Pod·Service 주소 (10.42/16, 10.43/16)
+        - 172.16.0.0/12      # 사설 주소 (RFC 1918)
+        - 192.168.0.0/16     # 동아리 와이파이, 노드
+        - 100.64.0.0/10      # Tailscale (RFC 6598)

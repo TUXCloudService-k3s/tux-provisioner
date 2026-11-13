@@ -1,10 +1,12 @@
-"""provision.py 자체 확인. 실행: python test_provision.py  (클러스터와 틀 파일이 없어도 된다)"""
+"""provision.py 자체 확인. 실행: python test_provision.py  (클러스터가 없어도 된다. 틀은 templates/를 읽는다)"""
 import yaml
 
 from kubernetes.dynamic.exceptions import ConflictError, NotFoundError
+from kubernetes.utils import parse_quantity
 
-from provision import (IMAGES, InputError, add_destination, check_capacity, check_user_id, clean_public_key, create,
-                       delete_space, destination, fill, find_space, pod_request, remove_destination, status)
+from provision import (IMAGES, SIZES, TEMPLATES_DIR, InputError, add_destination, build_values, check_capacity,
+                       check_storage, check_user_id, clean_public_key, create, delete_space, destination, fill,
+                       find_space, pod_request, remove_destination, render, status)
 
 GOOD_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA me@laptop"
 TEMPLATE = """
@@ -242,5 +244,21 @@ assert status(FakeCluster(spaces=SPACE, pod=pod(
     [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}])), "a")[1].startswith("대기 중")
 assert status(FakeCluster(spaces={"u-dev-a": (MANAGED, "Terminating")}), "a")[1] == "지우는 중"
 assert rejected(lambda value: status(FakeCluster(spaces={"u-dev-b": (None, "Active")}), value), "b")
+
+# 13. 크기 목록과 스토리지: 목록에 없는 크기, 범위 밖·정수 아닌 스토리지는 거절
+assert check_storage("10") == "10Gi" and check_storage(" 1 ") == "1Gi"
+for bad in ["0", "21", "1.5", "10Gi", "-1", "", "²"]:
+    assert rejected(check_storage, bad), bad
+assert rejected(lambda size: build_values("test", "rocky-10", size, "10", GOOD_KEY), "huge")
+assert rejected(lambda name: build_values("test", name, "nano", "10", GOOD_KEY), "windows")
+
+# 14. 실제 틀: 값이 다 채워지고, 크기 목록이 모두 LimitRange min 이상이다 (min보다 작으면 API 서버가 거절함)
+objects = render(TEMPLATES_DIR, build_values("test", "ubuntu-26.04", "small", "10", GOOD_KEY))
+assert "${" not in yaml.safe_dump_all(objects)
+minimum = next(o for o in objects if o["kind"] == "LimitRange")["spec"]["limits"][0]["min"]
+for name, size in SIZES.items():
+    assert all(parse_quantity(size[k]) >= parse_quantity(minimum[k]) for k in ("cpu", "memory")), name
+resources = next(o for o in objects if o["kind"] == "StatefulSet")["spec"]["template"]["spec"]["containers"][0]["resources"]
+assert resources == {"requests": {"cpu": "500m", "memory": "2Gi"}, "limits": {"memory": "2Gi"}}
 
 print("모든 확인 통과")

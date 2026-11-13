@@ -33,7 +33,18 @@ IMAGES = {
         "user": "rocky",
     },
 }
+# 고를 수 있는 크기 목록 (계획서 12장, AWS 인스턴스 유형처럼). CPU = 보장되는 최소(상한 없음), 메모리 = 예약 = 상한.
+# 가장 작은 것은 틀의 LimitRange min과 같다. 크기를 바꾸면 test_provision.py가 min 이상인지 확인한다.
+SIZES = {
+    "nano":   {"cpu": "250m", "memory": "512Mi"},
+    "micro":  {"cpu": "250m", "memory": "1Gi"},
+    "small":  {"cpu": "500m", "memory": "2Gi"},
+    "medium": {"cpu": "1",    "memory": "4Gi"},
+}
+# ponytail: 최댓값 20은 임시. Longhorn에 실제로 남은 양을 팀원에게 확인해 고친다 (계획서 12장)
+STORAGE_GIB = (1, 20)                              # 스토리지(GiB) 범위. AWS EBS처럼 크기와 따로 정수로 받는다
 STORAGE_CLASS = "longhorn"                         # 사용자 볼륨의 StorageClass (계획서 7장)
+TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"   # 틀은 코드 옆에 있다 (이미지에도 함께 들어감)
 TEMPLATE_FILES = ["tenant.yaml", "workspace.yaml"]  # 순서대로 읽는다: 학생 공간 먼저, 그 안의 환경 다음
 FIELD_MANAGER = "tux-provisioner"                  # API 서버에 남는 이름: "이 값은 누가 정했는가"
 MANAGED_LABEL = ("app.kubernetes.io/managed-by", "tux-provisioner")  # 틀이 학생 공간에 붙이는 관리 표시
@@ -65,10 +76,13 @@ def check_user_id(user_id):
     return user_id
 
 
-def check_size(name, value, pattern):
-    if not re.fullmatch(pattern, value):
-        raise InputError(f"{name} 값의 모양이 맞지 않습니다")
-    return value
+def check_storage(value):
+    """스토리지 GiB 정수를 확인하고 틀에 넣을 모양('10Gi')으로 돌려준다."""
+    text = str(value).strip()
+    low, high = STORAGE_GIB
+    if not re.fullmatch(r"[0-9]{1,5}", text) or not low <= int(text) <= high:
+        raise InputError(f"스토리지는 {low}–{high} 사이의 정수(GiB)여야 합니다")
+    return f"{int(text)}Gi"
 
 
 def clean_public_key(text):
@@ -113,28 +127,33 @@ def render(templates_dir, values):
     return objects
 
 
-def build_values(args):
-    """명령의 인자를 확인하고, 틀의 자리표시 7종에 넣을 값을 만든다."""
-    if args.os not in IMAGES:
+def build_values(user_id, os_name, size, storage, key_text):
+    """입력을 확인하고, 틀의 자리표시 7종에 넣을 값을 만든다. 명령과 웹 폼이 함께 쓴다."""
+    if os_name not in IMAGES:
         raise InputError(f"고를 수 있는 OS: {', '.join(IMAGES)}")
-    try:
-        key_text = Path(args.key_file).expanduser().read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        raise InputError("공개키 파일을 읽을 수 없습니다") from None
+    if size not in SIZES:
+        raise InputError(f"고를 수 있는 크기: {', '.join(SIZES)}")
     return {
-        "USER_ID": check_user_id(args.id),
-        "IMAGE": IMAGES[args.os]["image"],
-        "CPU": check_size("CPU", args.cpu, r"[1-9][0-9]{0,4}m|[1-9][0-9]?"),          # 예: 500m, 2
-        "MEMORY": check_size("메모리", args.memory, r"[1-9][0-9]{0,5}(Mi|Gi)"),        # 예: 512Mi, 2Gi
-        "STORAGE": check_size("스토리지", args.storage, r"[1-9][0-9]{0,5}(Mi|Gi)"),    # 예: 10Gi
+        "USER_ID": check_user_id(user_id),
+        "IMAGE": IMAGES[os_name]["image"],
+        "CPU": SIZES[size]["cpu"],
+        "MEMORY": SIZES[size]["memory"],
+        "STORAGE": check_storage(storage),
         "STORAGE_CLASS": STORAGE_CLASS,
         "SSH_PUBLIC_KEY": clean_public_key(key_text),
     }
 
 
 def connect():
-    """신원 파일(KUBECONFIG 또는 ~/.kube/config)을 읽어 API 서버와 주고받을 준비를 한다."""
-    config.load_kube_config()
+    """API 서버와 주고받을 준비를 한다.
+
+    Pod 안이면 쿠버네티스가 넣어 준 서비스 계정 토큰을 쓰고,
+    아니면(main에서 명령으로 실행) 신원 파일(KUBECONFIG 또는 ~/.kube/config)을 쓴다.
+    """
+    try:
+        config.load_incluster_config()
+    except config.ConfigException:
+        config.load_kube_config()
     return dynamic.DynamicClient(ApiClient())
 
 
@@ -361,11 +380,10 @@ def main(argv=None):
         p = commands.add_parser(command, help=text)   # 두 명령은 같은 값을 받는다
         p.add_argument("--id", required=True, help="학번 (시험은 test)")
         p.add_argument("--os", required=True, help=f"OS: {', '.join(IMAGES)}")
-        p.add_argument("--cpu", required=True, help="예: 500m")
-        p.add_argument("--memory", required=True, help="예: 1Gi")
-        p.add_argument("--storage", required=True, help="예: 10Gi")
+        p.add_argument("--size", required=True, help=f"크기: {', '.join(SIZES)}")
+        p.add_argument("--storage", required=True, help=f"스토리지 GiB 정수 ({STORAGE_GIB[0]}–{STORAGE_GIB[1]}), 예: 10")
         p.add_argument("--key-file", required=True, help="SSH 공개키 파일 (.pub)")
-        p.add_argument("--templates", default="~/gitops-manifests/tenant-template", help="틀 폴더")
+        p.add_argument("--templates", default=str(TEMPLATES_DIR), help="틀 폴더")
 
     args = parser.parse_args(argv)
     try:
@@ -389,7 +407,11 @@ def main(argv=None):
             delete_space(api, name, uid)
             print(f"지우기 시작함: {name}  (다 지워졌는지는 kubectl get ns {name} 으로 확인)")
             return
-        values = build_values(args)
+        try:
+            key_text = Path(args.key_file).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise InputError("공개키 파일을 읽을 수 없습니다") from None
+        values = build_values(args.id, args.os, args.size, args.storage, key_text)
         objects = render(Path(args.templates).expanduser(), values)
         if args.command == "render":
             yaml.safe_dump_all(objects, sys.stdout, sort_keys=False, allow_unicode=True)

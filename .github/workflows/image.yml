@@ -1,0 +1,40 @@
+name: tux-provisioner image
+
+# 언제 실행하나: main 브랜치에 push했고, 이미지에 들어가는 파일이나 이 설정이 바뀌었을 때만
+on:
+  push:
+    branches: [main]
+    paths:
+      - provision.py
+      - app.py
+      - templates/**
+      - requirements.txt
+      - test_provision.py
+      - Dockerfile
+      - .github/workflows/image.yml
+
+# 자동 토큰(GITHUB_TOKEN)에 줄 권한: 저장소 읽기, 레지스트리에 올리기
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # 이미지 주소. 꼬리표(태그)는 커밋 번호 (latest를 쓰지 않는다)
+  IMAGE: ghcr.io/tuxcloudservice-k3s/tux-provisioner:${{ github.sha }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # 저장소 내용을 작업 기계로 가져온다
+      - uses: actions/checkout@v7
+      # 자동 토큰으로 GitHub 레지스트리에 로그인
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      # 저장소 맨 위의 Dockerfile로 이미지를 만든다
+      - run: docker build -t "$IMAGE" .
+      # 올리기 전 확인 ①: 이미지 안의 라이브러리로 자체 확인을 돌린다 (저장소 폴더를 붙여서)
+      - run: docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python "$IMAGE" test_provision.py
+      # 올리기 전 확인 ②: 웹 폼이 불러와지는가 (FastAPI·python-multipart 설치 확인). DB는 임시 위치에
+      - run: docker run --rm -e TUX_DB=/tmp/check.db --entrypoint python "$IMAGE" -c "import app"
+      # 확인을 통과했을 때만 레지스트리에 올린다 (앞 단계가 실패하면 여기까지 오지 않음)
+      - run: docker push "$IMAGE"

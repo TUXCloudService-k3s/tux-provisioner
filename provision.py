@@ -4,6 +4,7 @@
 지금 있는 명령:
   render  값을 채운 결과를 화면에 출력한다. 클러스터에는 아무것도 보내지 않는다.
   create  값을 채운 결과를 클러스터에 만든다. 이미 있는 학번이면 거절한다.
+  delete  학생 공간을 지운다. 컨테이너와 볼륨의 자료가 모두 사라지고 되살릴 수 없다.
 """
 import argparse
 import base64
@@ -16,7 +17,7 @@ import yaml
 from kubernetes import config, dynamic
 from kubernetes.client import ApiClient
 from kubernetes.client.rest import ApiException
-from kubernetes.dynamic.exceptions import ConflictError
+from kubernetes.dynamic.exceptions import ConflictError, NotFoundError
 
 # 사용자가 고를 수 있는 OS 목록. image = 이미지 주소:커밋 번호, user = 로그인 계정 이름 (계획서 11장).
 # 이미지를 새로 만들면 여기의 커밋 번호를 바꾼다.
@@ -33,6 +34,7 @@ IMAGES = {
 STORAGE_CLASS = "longhorn"                         # 사용자 볼륨의 StorageClass (계획서 7장)
 TEMPLATE_FILES = ["tenant.yaml", "workspace.yaml"]  # 순서대로 읽는다: 학생 공간 먼저, 그 안의 환경 다음
 FIELD_MANAGER = "tux-provisioner"                  # API 서버에 남는 이름: "이 값은 누가 정했는가"
+MANAGED_LABEL = ("app.kubernetes.io/managed-by", "tux-provisioner")  # 틀이 학생 공간에 붙이는 관리 표시
 
 # 받아들이는 공개키 종류 (OpenSSH가 쓰는 이름)
 KEY_TYPES = {
@@ -159,9 +161,37 @@ def create(api, objects):
     return done
 
 
+def find_space(api, user_id):
+    """지워도 되는 학생 공간인지 확인하고 (이름, 고유 번호)를 돌려준다. 아무것도 바꾸지 않는다."""
+    name = f"u-dev-{check_user_id(user_id)}"       # 이름은 여기서 조립한다. Namespace 이름을 직접 받지 않는다
+    namespaces = api.resources.get(api_version="v1", kind="Namespace")
+    try:
+        space = namespaces.get(name=name).to_dict()
+    except NotFoundError:
+        raise InputError("없는 학번입니다") from None
+    labels = space["metadata"].get("labels") or {}
+    if labels.get(MANAGED_LABEL[0]) != MANAGED_LABEL[1]:
+        raise InputError("이 서비스가 만든 공간이 아니어서 지우지 않습니다")
+    if space.get("status", {}).get("phase") == "Terminating":
+        raise InputError("이미 지우는 중입니다")
+    return name, space["metadata"]["uid"]
+
+
+def delete_space(api, name, uid):
+    """확인한 바로 그 공간을 지운다. 안의 컨테이너·볼륨 요청도 함께 지워진다."""
+    namespaces = api.resources.get(api_version="v1", kind="Namespace")
+    # preconditions.uid: 확인한 뒤 같은 이름의 다른 공간으로 바뀌었다면 API 서버가 거절한다
+    options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid}}
+    namespaces.delete(name=name, body=options)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="tux-cloud 학생 환경 프로비저닝")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    p = commands.add_parser("delete", help="학생 공간을 지운다 (자료가 모두 사라짐)")
+    p.add_argument("--id", required=True, help="학번")
+    p.add_argument("--yes", action="store_true", help="이름을 다시 묻지 않고 지운다")
 
     for command, text in [
         ("render", "값을 채운 결과를 출력한다 (클러스터에 보내지 않음)"),
@@ -178,6 +208,20 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "delete":
+            api = connect()
+            name, uid = find_space(api, args.id)
+            if not args.yes:
+                print(f"지울 공간: {name}  (컨테이너와 볼륨의 자료가 모두 사라지고 되살릴 수 없습니다)")
+                try:
+                    answer = input("진행하려면 위 이름을 그대로 입력하세요: ")
+                except EOFError:
+                    answer = ""
+                if answer.strip() != name:
+                    sys.exit("취소했습니다. 아무것도 바꾸지 않았습니다")
+            delete_space(api, name, uid)
+            print(f"지우기 시작함: {name}  (다 지워졌는지는 kubectl get ns {name} 으로 확인)")
+            return
         values = build_values(args)
         objects = render(Path(args.templates).expanduser(), values)
         if args.command == "render":

@@ -1,9 +1,9 @@
 """provision.py 자체 확인. 실행: python test_provision.py  (클러스터와 틀 파일이 없어도 된다)"""
 import yaml
 
-from kubernetes.dynamic.exceptions import ConflictError
+from kubernetes.dynamic.exceptions import ConflictError, NotFoundError
 
-from provision import InputError, check_user_id, clean_public_key, create, fill
+from provision import InputError, check_user_id, clean_public_key, create, delete_space, fill, find_space
 
 GOOD_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA me@laptop"
 TEMPLATE = """
@@ -104,5 +104,39 @@ try:
 except RuntimeError:
     pass
 assert api.calls == [("create", "Namespace"), ("apply", "Service"), ("delete", "u-dev-x")]
+
+
+# 7. delete: 관리 표시가 있는 학생 공간만 지운다
+class FakeSpaces:
+    """Namespace 창구 흉내. spaces = {이름: (표시, 상태)}"""
+    def __init__(self, spaces):
+        self.spaces, self.deleted = spaces, []
+        self.resources = self
+
+    def get(self, name=None, **kind):          # api.resources.get(...)과 namespaces.get(name=...) 둘 다 흉내
+        if name is None:
+            return self
+        if name not in self.spaces:
+            raise NotFoundError(type("E", (), {"status": 404, "reason": "", "body": "", "headers": {}})())
+        labels, phase = self.spaces[name]
+        data = {"metadata": {"name": name, "uid": f"uid-{name}", "labels": labels}, "status": {"phase": phase}}
+        return type("R", (), {"to_dict": lambda self: data})()
+
+    def delete(self, name, body):
+        self.deleted.append((name, body["preconditions"]["uid"]))
+
+
+MANAGED = {"app.kubernetes.io/managed-by": "tux-provisioner"}
+api = FakeSpaces({
+    "u-dev-a": (MANAGED, "Active"),
+    "u-dev-b": (None, "Active"),               # 표시 없음: 손으로 만든 공간
+    "u-dev-c": (MANAGED, "Terminating"),
+})
+assert find_space(api, "a") == ("u-dev-a", "uid-u-dev-a")
+for user_id in ["b", "c", "none", "../kube-system", "kube-system"]:
+    assert rejected(lambda value: find_space(api, value), user_id), user_id
+assert api.deleted == []                       # 확인만으로는 아무것도 지우지 않는다
+delete_space(api, *find_space(api, "a"))
+assert api.deleted == [("u-dev-a", "uid-u-dev-a")]   # 확인한 그 공간(고유 번호)만 지운다
 
 print("모든 확인 통과")

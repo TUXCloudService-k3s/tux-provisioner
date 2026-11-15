@@ -3,3 +3,5 @@
 .venv/
 # Python이 실행할 때 만드는 임시 파일
 __pycache__/
+# macOS가 폴더마다 만드는 파일
+.DS_Store

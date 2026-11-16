@@ -68,7 +68,7 @@ client.post(f"/admin/{request_id}/approve", auth=ADMIN)
 client.post(f"/admin/{request_id}/approve", auth=ADMIN)
 assert created == ["u-dev-test"]
 page = client.get(status_url).text
-assert "승인됨" in page and "ssh -J jump@192.168.1.50:30022 ubuntu@ssh.u-dev-test.svc.cluster.local" in page
+assert "승인됨" in page and "ssh -J jump@192.168.1.201:30022 ubuntu@ssh.u-dev-test.svc.cluster.local" in page
 
 # 5. 거절: 대기 중인 것만, 거절된 것은 승인할 수 없다
 other = apply(user_id="test2").headers["location"].rsplit("/", 1)[1]

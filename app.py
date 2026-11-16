@@ -19,7 +19,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 import provision
 
 DB_PATH = os.environ.get("TUX_DB", "/data/requests.db")   # 볼륨 위의 파일 (계획서 12장 "신청 보관 장소")
-JUMP_ADDRESS = "192.168.1.50:30022"                       # 학생이 SSH로 들어오는 입구 (계획서 10장)
+JUMP_ADDRESS = "192.168.1.201:30022"                       # 학생이 SSH로 들어오는 입구 (계획서 10장)
 STATE_TEXT = {"pending": "승인 대기", "approving": "승인 처리 중", "approved": "승인됨", "rejected": "거절됨"}
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)   # 자동 API 문서는 끈다: 화면 두 개만 연다

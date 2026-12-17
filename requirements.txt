@@ -1,9 +1,3 @@
-# 이 프로젝트가 쓰는 Python 라이브러리와 버전. 설치: pip install -r requirements.txt
-# 쿠버네티스 Python 클라이언트 라이브러리. 앞자리 37 = 쿠버네티스 1.37과 짝 (계획서 12장)
+# 서버가 쓰는 라이브러리. CLI(tuxpvc.py)는 설치할 것이 없다.
+# 쿠버네티스 Python 클라이언트. 앞자리 37 = 쿠버네티스 1.37과 짝
 kubernetes==37.0.2
-# 웹 폼 (계획서 12장 ⑧). 버전은 2026-11-13 맥북 Python 3.14.2에 설치되어 test_app.py가 통과한 것
-fastapi==0.162.5
-# FastAPI 앱을 띄워 요청을 받는 실행 프로그램
-uvicorn==0.54.0
-# 브라우저 HTML 폼의 제출 값을 꺼내는 데 필요 (FastAPI 문서 "Form Data")
-python-multipart==0.0.33

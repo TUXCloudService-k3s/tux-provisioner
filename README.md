@@ -1,66 +1,80 @@
-# tux-provisioner
+# TUX Cloud PVC 신청
 
-tux-cloud의 프로비저닝 서비스다. 사용자 신청을 받아 사용자 공간(Namespace `u-dev-<학번>`)과 사용자 환경(SSH 컨테이너 + 볼륨)을 쿠버네티스 API로 만든다.
+사용자는 CLI로 신청하고, main의 서버가 월요일마다 승인해 SSH 환경과 PVC를 만든다. 웹 화면은 없다.
 
 ## 파일
 
-| 파일 | 내용 |
-|---|---|
-| `provision.py` | 프로비저닝 코드와 운영 명령 `render`·`create`·`delete`·`status` |
-| `app.py` | 웹 폼(FastAPI): 신청, 상태 조회, 관리자 승인·거절. `provision.py`의 함수를 부른다 |
-| `templates/tenant.yaml` | 사용자 공간 틀: Namespace, LimitRange, ServiceAccount, NetworkPolicy |
-| `templates/workspace.yaml` | 사용자 환경 틀: Service `ssh`, StatefulSet `workspace` |
-| `test_provision.py`, `test_app.py` | 자체 확인. 클러스터 없이 돈다 |
-| `Dockerfile`, `.github/workflows/image.yml` | 이미지 설계도와 빌드 workflow |
+| 파일 | 도는 곳 | 내용 |
+|---|---|---|
+| `tuxpvc.py` | 사용자·관리자 PC | CLI. Python 3.10 이상, 설치할 라이브러리 없음 |
+| `server.py` | main | JSON API, 로그인, 이메일, 작업자 |
+| `service.py` | main | 신청·승인·예약·연장·만료 규칙과 SQLite |
+| `cluster.py` | main | `provision.py`를 불러 만들고 지운다 |
+| `members.py` | main | 본인인증. 인원관리 DB가 정해지면 이 파일만 바꾼다 |
+| `trial.py` | main | 홈페이지 없이 시험하는 도구 |
+| `test_service.py` | 개발 PC | 자체 확인. 클러스터 없이 돈다 |
 
-## 운영 명령
+## 기존 저장소에 적용
 
-클러스터 신원 파일(`KUBECONFIG` 또는 `~/.kube/config`)이 있는 곳에서 실행한다.
+1. 이 폴더의 파일을 `tux-provisioner`에 넣는다. `Dockerfile`, `requirements.txt`, `README.md`는 덮어쓴다.
+2. `app.py`, `test_app.py`를 지운다. 먼저 만든 메뉴형 `cli.py`도 필요 없다.
+3. `provision.py`, `test_provision.py`, `templates/`는 그대로 둔다.
+4. `pip install -r requirements.txt` 뒤 `python test_provision.py`와 `python test_service.py`를 돌린다.
 
-```bash
-python provision.py render --id test --os ubuntu-26.04 --size small --storage 10 --key-file key.pub
-python provision.py create --id test --os ubuntu-26.04 --size small --storage 10 --key-file key.pub
-python provision.py status --id test
-python provision.py delete --id test
+## 배포 (`gitops-manifests/base/provisioner.yaml`)
+
+포트, `/healthz`, 볼륨, ServiceAccount는 그대로 쓴다. `replicas: 1`도 유지한다 (작업자가 하나여야 한다).
+`ADMIN_PASSWORD`를 지우고 `env`에 아래를 더한 뒤, 이미지의 커밋 번호를 바꾼다.
+
+```yaml
+- { name: TUX_CAPACITY_GIB, value: "70" }
+- { name: TUX_BASE_PATH, value: "/pvc" }     # https://동아리주소/pvc 로 열 때
+- { name: TUX_SMTP_HOST, value: "smtp.example.com" }
+- { name: TUX_MAIL_FROM, value: "tux@example.com" }
+- { name: TUX_SMTP_USER, value: "tux@example.com" }
+- name: TUX_SMTP_PASSWORD
+  valueFrom: { secretKeyRef: { name: tux-pvc-smtp, key: password } }
 ```
 
-- `render`: 값을 채운 결과를 출력만 한다. 클러스터에 보내지 않는다.
-- `create`: 이미 있는 학번이면 거절한다. 도중에 실패하면 만든 것을 되돌린다.
-- `delete`: 컨테이너와 볼륨의 자료가 모두 사라지고 되살릴 수 없다.
+SMTP는 587 포트의 STARTTLS를 쓴다. 웹사이트의 HTTPS 주소 중 `/pvc/`로 시작하는 요청을 경로를 유지한 채
+이 서비스로 넘긴다. 로그인 비밀번호가 지나가므로 바깥 주소는 반드시 HTTPS여야 한다.
 
-## 웹 폼
+## 명령
 
-| 주소 | 내용 |
-|---|---|
-| `/` | 신청 화면 |
-| `/requests/<신청 번호>` | 신청 상태와 접속 명령 |
-| `/admin` | 관리자 화면: 대기 목록, 승인, 거절 (HTTP Basic, 계정 `admin`) |
-| `/healthz` | 준비 상태 확인 |
+`python tuxpvc.py`만 실행하면 소개와 메뉴가 나오고, 번호로 고르면 된다. 관리자로 로그인하면 관리자 메뉴가 더해진다.
+주소를 매번 묻지 않게 하려면 배포 전에 `tuxpvc.py`의 `DEFAULT_URL` 기본값에 동아리 주소를 적는다.
 
-환경 변수: `TUX_DB`(신청을 담는 SQLite 파일 경로), `ADMIN_PASSWORD`(관리자 비밀번호. 비어 있으면 아무도 들어오지 못한다).
-
-## 자체 확인
+아래처럼 명령을 바로 쓸 수도 있다.
 
 ```bash
-pip install -r requirements.txt
-python test_provision.py
-pip install httpx
-python test_app.py
+python tuxpvc.py login --url https://동아리주소/pvc
+python tuxpvc.py capacity
+python tuxpvc.py request      # OS, 크기, 용량, 공개키를 차례로 묻는다
+python tuxpvc.py status
+python tuxpvc.py extend
+python tuxpvc.py cancel
+
+python tuxpvc.py admin list   # --all: 끝난 신청까지
+python tuxpvc.py admin approve 3
+python tuxpvc.py admin reject 3 --reason "용도를 적어 주세요"
 ```
 
-- `httpx`는 `test_app.py`에만 필요해서 `requirements.txt`에 넣지 않았다.
+## 규칙
 
-## 빌드와 배포
+- 갱신일은 월요일 09:00 (한국 시간). 예약을 먼저, 그다음 일반 신청을 신청 순서대로 승인한다.
+- 앞 신청이 남은 용량에 안 들어가면 예약으로 두고, 들어가는 다음 신청을 승인한다.
+- 월요일 승인은 다음 월요일 09:00에, 관리자의 즉시 승인은 환경이 준비된 때부터 7일 뒤에 만료된다.
+- 만료 하루 전에 이메일을 보내고, 만료되면 환경과 자료를 바로 지운다.
+- 연장은 자료를 그대로 두고 7일 늘린다. 용량 예약이 하나라도 있으면 거절하고, 만료가 7일 넘게 남았으면 거절한다.
+- 한 사람에 하나만 신청하거나 쓸 수 있다.
 
-`main`에 push하면 workflow가 이미지를 만들고, 이미지 안에서 `test_provision.py`를 돌린 뒤 `ghcr.io/tuxcloudservice-k3s/tux-provisioner:<커밋 번호>`로 올린다.
-새 이미지를 쓰려면 `gitops-manifests/base/provisioner.yaml`의 커밋 번호를 바꾸고 적용한다.
+## 홈페이지 없이 시험
 
-## 주의
+`trial.py`가 127.0.0.1에만 열리는 임시 서버를 켠다. 사용법은 파일 맨 위에 있다. 운영 이미지에는 들어가지 않는다.
 
-- 틀(`templates/`)은 그대로 `kubectl apply` 하지 않는다. `provision.py`가 값을 채워 보낸다.
-- 이미지는 공개된다. 비밀값을 코드와 이미지에 넣지 않는다.
-- 실제 학번을 코드, 커밋 메시지에 남기지 않는다. 시험 값은 `test`.
+```bash
+python trial.py start --fake   # 클러스터를 건드리지 않는 연습. 다른 명령에도 --fake를 붙인다
+python trial.py start          # 진짜 클러스터에 u-dev-test, u-dev-test2를 만든다
+```
 
-## 관련 문서
-
-구축 과정과 결정은 문서 저장소 `tux-cloud-docs`의 `build/u3-tenant-model/`, `build/u5-user-environment/`, `build/u6-provisioning-service/`에 있다.
+`trial-data/`는 Git에 올리지 않는다 (`.gitignore`에 추가).

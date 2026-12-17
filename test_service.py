@@ -1,0 +1,316 @@
+"""자체 확인. 실행: python test_service.py (클러스터 없이 돈다. 시간과 클러스터는 가짜, DB와 HTTP는 진짜)"""
+import contextlib
+import io
+import json
+import tempfile
+import threading
+from datetime import datetime
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import provision
+import tuxpvc
+from members import Member, SqliteMembers
+from server import App, make_handler
+from service import DAY, KST, WEEK, Refused, Service, last_renewal
+
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA me"
+OS = "rocky-10"
+TMP = Path(tempfile.mkdtemp())
+
+
+def at(day, hour, minute=0):   # 2026년 12월. 21일과 28일이 월요일
+    return int(datetime(2026, 12, day, hour, minute, tzinfo=KST).timestamp())
+
+
+class FakeCluster:
+    def __init__(self):
+        self.spaces, self.slow_delete, self.error = {}, False, None
+
+    def exists(self, user_id):
+        return user_id in self.spaces
+
+    def create(self, row):
+        if self.error:
+            error, self.error = self.error, None
+            self.spaces[row["user_id"]] = row["storage"]   # 반쯤 만들고 실패
+            if isinstance(error, provision.InputError):
+                del self.spaces[row["user_id"]]
+            raise error
+        self.spaces[row["user_id"]] = row["storage"]
+
+    def ready(self, user_id):
+        return True, "준비됨"
+
+    def delete(self, user_id):
+        if user_id not in self.spaces:
+            return True
+        if not self.slow_delete:
+            del self.spaces[user_id]
+        return False
+
+
+class Clock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+count = 0
+
+
+def setup(now=at(18, 12), capacity=30):
+    global count
+    count += 1
+    clock, cluster = Clock(now), FakeCluster()
+    return Service(str(TMP / f"{count}.db"), cluster, capacity, "jump:30022", clock), cluster, clock
+
+
+def ask(service, user_id, gib):
+    return service.request(Member(user_id, user_id, f"{user_id}@x.y", False), OS, "nano", gib, KEY)
+
+
+def refused(function, *args):
+    try:
+        function(*args)
+    except (Refused, provision.InputError) as error:
+        return str(error)
+    raise AssertionError("거절되지 않음")
+
+
+def state(service, user_id):
+    return service.mine(user_id)[0]["state"]
+
+
+def run(service, times=4):
+    for _ in range(times):
+        service.tick()
+
+
+def subjects(service):
+    sent = []
+    service.send_mails(lambda address, subject, body: sent.append((address.split("@")[0], subject)))
+    return sent
+
+
+# 1. 갱신 시각: 월요일 09:00 정각부터 그 주로 센다
+assert last_renewal(at(21, 8, 59)) == at(14, 9) and last_renewal(at(21, 9)) == at(21, 9)
+assert last_renewal(at(27, 23)) == at(21, 9)
+
+# 2. 금요일 신청 → 월요일 자동 승인 → 알림 → 하루 전 알림 → 다음 월요일 만료·삭제
+s, c, t = setup()
+assert ask(s, "a", 10)["state"] == "pending"
+run(s)
+assert state(s, "a") == "pending" and not c.spaces
+t.now = at(21, 9)
+run(s)
+assert state(s, "a") == "active" and c.spaces == {"a": 10}
+assert s.mine("a")[0]["expires_at"] == at(28, 9) and "jump:30022" in s.mine("a")[0]["ssh"]
+assert [x[1] for x in subjects(s)] == ["[TUX Cloud] 볼륨이 준비되었습니다"]
+t.now = at(27, 9)
+run(s)
+assert "내일 만료" in subjects(s)[0][1] and not subjects(s)
+t.now = at(28, 9)
+run(s)
+assert state(s, "a") == "expired" and not c.spaces
+
+# 3. 한 사람에 하나, 클러스터에 이미 있는 학번, 잘못된 입력은 거절
+s, c, t = setup()
+ask(s, "a", 10)
+assert "이미" in refused(ask, s, "a", 1)
+c.spaces["old"] = 1
+assert "이미 클러스터에" in refused(ask, s, "old", 1)
+refused(ask, s, "b", 0)
+assert s.cancel("a") and ask(s, "a", 5)
+
+# 4. 용량 부족 → 안내와 예약 → 예약이 있으면 연장 거절 → 다음 월요일에 예약이 먼저
+s, c, t = setup()
+ask(s, "a", 20)
+ask(s, "b", 10)
+t.now = at(21, 9)
+run(s)
+answer = ask(s, "c", 15)
+assert answer["state"] == "waiting" and "0GiB" in answer["message"] and "2026-12-28" in answer["message"]
+assert "연장할 수 없습니다" in refused(s.extend, "a")
+assert "적습니다" in refused(s.approve, answer["id"])
+t.now = at(28, 8, 59)
+run(s)
+c.slow_delete = True   # 옛 볼륨이 천천히 지워지는 동안에는 만들지 않는다
+t.now = at(28, 9)
+run(s)
+assert state(s, "c") == "approved" and "c" not in c.spaces and state(s, "a") == "deleting"
+c.slow_delete = False
+run(s)
+assert state(s, "c") == "active" and c.spaces == {"c": 15}
+
+# 5. 예약(나중 신청)이 일반 대기(먼저 신청)보다 먼저
+s, c, t = setup()
+ask(s, "a", 20)
+ask(s, "late", 20)
+assert state(s, "late") == "waiting"
+t.now = at(21, 9)
+run(s)
+assert state(s, "late") == "active" and state(s, "a") == "waiting"
+assert ("a", "[TUX Cloud] 이번 주에 할당하지 못했습니다") in subjects(s)
+
+# 6. 연장: 자료는 그대로, 만료만 일주일 뒤로. 두 번 이어서는 안 됨. 만료 뒤에는 안 됨
+s, c, t = setup()
+ask(s, "a", 10)
+t.now = at(21, 9)
+run(s)
+t.now += DAY
+s.extend("a")
+assert s.mine("a")[0]["expires_at"] == at(28, 9) + WEEK and "이미 연장" in refused(s.extend, "a")
+t.now = at(28, 9)
+run(s)
+assert state(s, "a") == "active" and c.spaces == {"a": 10}
+t.now = at(28, 9) + WEEK
+refused(s.extend, "a")
+run(s)
+assert state(s, "a") == "expired"
+
+# 7. 관리자 즉시 승인·반려
+s, c, t = setup()
+first, second = ask(s, "a", 10)["id"], ask(s, "b", 10)["id"]
+s.approve(first)
+run(s)
+assert state(s, "a") == "active" and s.mine("a")[0]["expires_at"] == t.now + WEEK
+s.reject(second, "목적 불분명")
+assert s.mine("b")[0]["message"] == "목적 불분명"
+refused(s.approve, second)
+refused(s.reject, first, "x")
+
+# 8. 만들다 오류: 정리하고 다시 만든다. 노드 자리 부족: 다음 갱신일 예약
+s, c, t = setup()
+s.approve(ask(s, "a", 10)["id"])
+c.error = RuntimeError("끊김")
+s.tick()
+assert state(s, "a") == "creating"
+run(s)
+assert state(s, "a") == "active"
+s.approve(ask(s, "b", 10)["id"])
+c.error = provision.InputError("자리 없음")
+run(s)
+assert state(s, "b") == "waiting"
+
+# 9. 서버가 월요일에 꺼져 있었으면 켜진 뒤 한 번 실행한다
+s, c, t = setup()
+ask(s, "a", 10)
+t.now = at(23, 15)
+run(s)
+assert state(s, "a") == "active" and s.mine("a")[0]["expires_at"] == at(28, 9)
+
+# 10. 동시에 신청해도 용량을 넘겨 pending이 되지 않는다
+s, c, t = setup(capacity=30)
+threads = [threading.Thread(target=ask, args=(s, f"u{n}", 10)) for n in range(8)]
+[x.start() for x in threads]
+[x.join() for x in threads]
+assert sorted(x["state"] for x in s.listing()["items"]) == ["pending"] * 3 + ["waiting"] * 5
+
+# 11. 메일 실패는 남겨 두었다가 5분 뒤 다시
+s, c, t = setup()
+s.reject(ask(s, "a", 1)["id"], "x")
+
+
+def broken(*args):
+    raise OSError
+
+
+s.send_mails(broken)
+assert not subjects(s)
+t.now += 301
+assert len(subjects(s)) == 1
+
+# 12. 진짜 HTTP로 CLI까지
+s, c, t = setup()
+members = SqliteMembers(str(TMP / "members.db"))
+members.add("boss", "관리자", "b@x.y", True, "boss-password")
+members.add("kim", "김", "k@x.y", False, "kim-password")
+web = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(App(s, members, "/pvc")))
+threading.Thread(target=web.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{web.server_port}/pvc"
+tuxpvc.SESSION = TMP / "home" / "session.json"
+(TMP / "key.pub").write_text(KEY)
+(TMP / "key").write_text("-----BEGIN OPENSSH PRIVATE KEY-----")
+
+
+def cli(*args, password=None):
+    tuxpvc.getpass.getpass = lambda prompt: password
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            tuxpvc.main(list(args))
+        except SystemExit as stop:
+            out.write(str(stop.code))
+    return out.getvalue()
+
+
+def sign_in(user_id, password):
+    return cli("login", "--url", url, "--id", user_id, password=password)
+
+
+order = ["request", "--os", OS, "--size", "nano", "--storage", "10", "--yes", "--key-file"]
+assert "https" in cli("login", "--url", "http://example.com", "--id", "a", password="x")
+assert "맞지 않습니다" in sign_in("kim", "wrong")
+assert "로그인했습니다" in sign_in("kim", "kim-password")
+assert tuxpvc.SESSION.stat().st_mode & 0o077 == 0
+assert "개인키" in cli(*order, str(TMP / "key"))
+assert "자동 승인" in cli(*order, str(TMP / "key.pub"))
+assert "승인 대기" in cli("status")
+assert "관리자만" in cli("admin", "approve", "1") and "관리자만" in cli("admin", "list")
+token = json.loads(tuxpvc.SESSION.read_text())
+cli("logout")
+assert "로그인이 필요" in cli("status")
+tuxpvc.SESSION.write_text(json.dumps(token))
+assert "로그인이 필요" in cli("status")   # 로그아웃한 토큰은 서버에서도 못 쓴다
+assert "(관리자)" in sign_in("boss", "boss-password")
+assert "kim" in cli("admin", "list") and "승인했습니다" in cli("admin", "approve", "1")
+run(s)
+sign_in("kim", "kim-password")
+assert "접속: ssh -J" in cli("status") and "연장했습니다" in cli("extend")
+
+# 13. 메뉴: 번호만으로 로그인, 신청, 용량, 관리자 승인까지
+(TMP / "home" / ".ssh").mkdir()
+(TMP / "home" / ".ssh" / "id_ed25519.pub").write_text(KEY)
+tuxpvc.Path.home = classmethod(lambda cls: TMP / "home")
+tuxpvc.DEFAULT_URL = url
+
+
+def play(*answers, password=None):
+    """answers를 차례로 입력한다. 다 쓰면 입력이 끝난 것으로 본다."""
+    lines = iter(answers)
+
+    def typed(prompt=""):
+        print(prompt, end="")
+        try:
+            return next(lines)
+        except StopIteration:
+            raise EOFError from None
+
+    tuxpvc.input = typed
+    return cli(password=password)
+
+
+members.add("lee", "이", "l@x.y", False, "lee-password")
+cli("logout")
+screen = play("1", "", "8")
+assert "일주일 단위로" in screen and "[사용법]" in screen and "감사합니다" in screen
+screen = play("2", "lee", "9", "1", "1", "99", "5", "1", "y", "", "3", "", "6", "n", "", "8", password="lee-password")
+assert "먼저 로그인" in screen and "목록에 있는 번호" in screen and "사이의 정수" in screen
+assert "자동 승인됩니다" in screen and "지금 신청할 수 있는 용량" in screen and "[관리자]" not in screen
+assert state(s, "lee") == "pending"
+assert "연장할 수 있는 볼륨이 없습니다" in play("5", "y", "", "8")   # 오류가 나도 메뉴로 돌아온다
+t.now += DAY
+assert "만료되었습니다" in play("4", "lee", "", "8", password="lee-password")
+cli("logout")
+screen = play("7", "boss", "", "8", "1", "", "9", "", "11", password="boss-password")
+assert "[관리자] 즉시 승인" in screen and "승인했습니다" in screen and "처리할 신청이 없습니다" in screen
+assert state(s, "lee") == "approved"
+for _ in range(5):
+    sign_in("kim", "wrong")
+assert "5분" in sign_in("kim", "kim-password")
+web.shutdown()
+
+print("모든 확인 통과")

@@ -6,10 +6,14 @@ on:
     branches: [main]
     paths:
       - provision.py
-      - app.py
+      - server.py
+      - service.py
+      - cluster.py
+      - members.py
       - templates/**
       - requirements.txt
       - test_provision.py
+      - test_service.py
       - Dockerfile
       - .github/workflows/image.yml
 
@@ -34,7 +38,8 @@ jobs:
       - run: docker build -t "$IMAGE" .
       # 올리기 전 확인 ①: 이미지 안의 라이브러리로 자체 확인을 돌린다 (저장소 폴더를 붙여서)
       - run: docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python "$IMAGE" test_provision.py
-      # 올리기 전 확인 ②: 웹 폼이 불러와지는가 (FastAPI·python-multipart 설치 확인). DB는 임시 위치에
-      - run: docker run --rm -e TUX_DB=/tmp/check.db --entrypoint python "$IMAGE" -c "import app"
+      - run: docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python "$IMAGE" test_service.py
+      # 올리기 전 확인 ②: 이미지에 넣은 파일만으로 서버가 불러와지는가 (Dockerfile에서 빠뜨린 파일 확인)
+      - run: docker run --rm --entrypoint python "$IMAGE" -c "import server, cluster"
       # 확인을 통과했을 때만 레지스트리에 올린다 (앞 단계가 실패하면 여기까지 오지 않음)
       - run: docker push "$IMAGE"

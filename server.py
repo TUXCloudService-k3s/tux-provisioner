@@ -3,12 +3,15 @@
 
 환경 변수
   TUX_DB            신청 DB 파일 (기본 /data/requests.db)
-  TUX_MEMBERS_DB    시험용 회원 DB 파일 (기본 /data/members.db)
+  TUX_SITE_URL      동아리 홈페이지 주소. 예: https://tux.cbnu.ac.kr  (없으면 시험용 회원 DB를 쓴다)
+  TUX_MEMBERS_DB    회원 연결 정보를 담는 파일 (기본 /data/members.db)
   TUX_CAPACITY_GIB  사용자에게 나눠 줄 전체 용량 (기본 70)
   TUX_BASE_PATH     웹사이트 주소 뒤에 붙는 경로. 예: /pvc  (기본 없음)
   TUX_JUMP_ADDRESS  SSH 입구 (기본 192.168.1.201:30022)
   TUX_PORT          기본 8000
   TUX_SMTP_HOST, TUX_SMTP_PORT(587), TUX_SMTP_USER, TUX_SMTP_PASSWORD, TUX_MAIL_FROM
+
+이메일 설정 확인: python server.py test-mail 받는주소
 """
 import json
 import logging
@@ -16,13 +19,14 @@ import os
 import re
 import smtplib
 import ssl
+import sys
 import threading
 import time
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import provision
-from members import SqliteMembers
+from members import open_members
 from service import Refused, Service
 
 log = logging.getLogger("tux-pvc")
@@ -194,9 +198,13 @@ def main():
         log.warning("TUX_SMTP_HOST, TUX_MAIL_FROM이 없어 이메일을 보내지 않고 쌓아 둡니다")
     wake = threading.Event()
     threading.Thread(target=work, args=(service, wake, mail_ready), daemon=True).start()
-    app = App(service, SqliteMembers(), os.environ.get("TUX_BASE_PATH", ""), wake.set)
+    app = App(service, open_members(), os.environ.get("TUX_BASE_PATH", ""), wake.set)
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("TUX_PORT", "8000"))), make_handler(app)).serve_forever()
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "test-mail":
+        send_mail(sys.argv[2], "[TUX Cloud] 시험 메일", "이 메일이 보이면 설정이 맞습니다.\n")
+        print("보냈습니다")
+    else:
+        main()

@@ -5,12 +5,12 @@ import json
 import tempfile
 import threading
 from datetime import datetime
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import provision
 import tuxpvc
-from members import Member, SqliteMembers
+from members import Member, SqliteMembers, WebsiteMembers
 from server import App, make_handler
 from service import DAY, KST, WEEK, Refused, Service, last_renewal
 
@@ -312,5 +312,57 @@ for _ in range(5):
     sign_in("kim", "wrong")
 assert "5분" in sign_in("kim", "kim-password")
 web.shutdown()
+
+# 14. 홈페이지 로그인 API (TUX-website-back-2와 같은 모양의 가짜 홈페이지)
+def person(number, username, student, role="USER"):
+    return {"id": number, "username": username, "nickname": username, "role": role, "studentNumber": student,
+            "email": f"{username}@x.y"}
+
+
+site_users = {u["username"]: u for u in (
+    person(1, "alice", "2023001"), person(2, "mallory", "2023002"), person(3, "guest", "2023003", "GUEST"),
+    person(4, "chief", "2023004", "ADMIN"), person(5, "empty", None), person(6, "2023001", "2023006"))}
+
+
+class Site(BaseHTTPRequestHandler):
+    def reply(self, status, data=None, token=None):
+        self.send_response(status)
+        if token is not None:
+            self.send_header("Set-Cookie", f"token={token}; Max-Age=604800; Path=/; HttpOnly")
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        good = data["username"] in site_users and data["password"] == f"pw-{data['username']}"
+        self.reply(200 if good else 400, token=f"t.{data['username']}" if good else "")
+
+    def do_GET(self):
+        self.reply(200, site_users[self.headers["Cookie"].removeprefix("token=t.")])
+
+    def log_message(self, *args):
+        pass
+
+
+site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+threading.Thread(target=site.serve_forever, daemon=True).start()
+w = WebsiteMembers(f"http://127.0.0.1:{site.server_port}", str(TMP / "links.db"))
+assert w.authenticate("alice", "wrong") is None and w.authenticate("nobody", "x") is None
+assert w.authenticate("alice", "pw-alice") == Member("2023001", "alice", "alice@x.y", False) == w.find("2023001")
+assert w.authenticate("2023001", "pw-alice").id == "2023001"   # 두 번째부터는 학번으로도
+assert w.authenticate("2023001", "pw-2023001") is None         # 남의 학번을 아이디로 만든 계정은 통하지 않는다
+assert w.authenticate("chief", "pw-chief").admin
+assert "정회원" in refused(w.authenticate, "guest", "pw-guest")
+assert "학번이 비어" in refused(w.authenticate, "empty", "pw-empty")
+site_users["mallory"]["studentNumber"] = "2023001"             # 내 정보에서 학번을 남의 것으로 고침
+assert "다른 계정" in refused(w.authenticate, "mallory", "pw-mallory")
+site_users["alice"]["studentNumber"] = "2023009"
+assert "다르거나" in refused(w.authenticate, "alice", "pw-alice")
+site.shutdown()
+try:
+    WebsiteMembers("http://example.com", None)
+    raise SystemExit("http 주소를 받아들임")
+except ValueError:
+    pass
 
 print("모든 확인 통과")

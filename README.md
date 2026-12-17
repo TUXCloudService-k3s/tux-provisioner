@@ -10,7 +10,7 @@
 | `server.py` | main | JSON API, 로그인, 이메일, 작업자 |
 | `service.py` | main | 신청·승인·예약·연장·만료 규칙과 SQLite |
 | `cluster.py` | main | `provision.py`를 불러 만들고 지운다 |
-| `members.py` | main | 본인인증. 인원관리 DB가 정해지면 이 파일만 바꾼다 |
+| `members.py` | main | 본인인증. 동아리 홈페이지의 로그인 API로 확인한다 |
 | `trial.py` | main | 홈페이지 없이 시험하는 도구 |
 | `test_service.py` | 개발 PC | 자체 확인. 클러스터 없이 돈다 |
 
@@ -28,12 +28,31 @@
 
 ```yaml
 - { name: TUX_CAPACITY_GIB, value: "70" }
-- { name: TUX_BASE_PATH, value: "/pvc" }     # https://동아리주소/pvc 로 열 때
-- { name: TUX_SMTP_HOST, value: "smtp.example.com" }
+- { name: TUX_BASE_PATH, value: "/pvc" }     # https://tux.cbnu.ac.kr/pvc
+- { name: TUX_SITE_URL, value: "https://tux.cbnu.ac.kr" }   # 로그인 확인
+- { name: TUX_SMTP_HOST, value: "smtp.gmail.com" }
 - { name: TUX_MAIL_FROM, value: "tux@example.com" }
 - { name: TUX_SMTP_USER, value: "tux@example.com" }
 - name: TUX_SMTP_PASSWORD
   valueFrom: { secretKeyRef: { name: tux-pvc-smtp, key: password } }
+```
+
+Secret은 Git에 넣지 않고 main에서 만든다. 공간 이름은 tux-provisioner가 있는 곳으로 바꾼다.
+
+```bash
+read -rs PW && kubectl -n tux-dev create secret generic tux-pvc-smtp --from-literal=password="$PW"; unset PW
+kubectl -n tux-dev exec deploy/tux-provisioner -- python server.py test-mail 내주소@example.com
+```
+
+홈페이지 서버의 nginx에는 443 `server` 블록의 `location / {` 위에 아래를 더한다. 주소 끝에 `/`를 붙이지 않는다.
+
+```nginx
+location /pvc/ {
+    proxy_pass http://<홈페이지 서버에서 보이는 main의 주소>;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_read_timeout 60s;
+}
 ```
 
 SMTP는 587 포트의 STARTTLS를 쓴다. 웹사이트의 HTTPS 주소 중 `/pvc/`로 시작하는 요청을 경로를 유지한 채
@@ -42,12 +61,12 @@ SMTP는 587 포트의 STARTTLS를 쓴다. 웹사이트의 HTTPS 주소 중 `/pvc
 ## 명령
 
 `python tuxpvc.py`만 실행하면 소개와 메뉴가 나오고, 번호로 고르면 된다. 관리자로 로그인하면 관리자 메뉴가 더해진다.
-주소를 매번 묻지 않게 하려면 배포 전에 `tuxpvc.py`의 `DEFAULT_URL` 기본값에 동아리 주소를 적는다.
+서버 주소의 기본값은 https://tux.cbnu.ac.kr/pvc 다. 바꾸려면 `--url`이나 환경 변수 `TUXPVC_URL`을 쓴다.
 
 아래처럼 명령을 바로 쓸 수도 있다.
 
 ```bash
-python tuxpvc.py login --url https://동아리주소/pvc
+python tuxpvc.py login
 python tuxpvc.py capacity
 python tuxpvc.py request      # OS, 크기, 용량, 공개키를 차례로 묻는다
 python tuxpvc.py status

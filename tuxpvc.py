@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-DEFAULT_URL = os.environ.get("TUXPVC_URL", "")   # 동아리 웹사이트 주소가 정해지면 여기에 기본값을 적는다
+DEFAULT_URL = os.environ.get("TUXPVC_URL", "https://tux.cbnu.ac.kr/pvc")
 SESSION = Path.home() / ".config" / "tuxpvc" / "session.json"
 KST = timezone(timedelta(hours=9))
 STATES = {"pending": "승인 대기", "waiting": "용량 예약", "approved": "승인됨", "creating": "만드는 중",
@@ -90,7 +90,7 @@ def choose(question, items):
 
 def login(args):
     url = check_url(args.url or DEFAULT_URL or input("서버 주소: ").strip(), args.allow_http)
-    user_id = args.id or input("학번: ").strip()
+    user_id = args.id or input("홈페이지 아이디 (한 번 로그인한 뒤에는 학번도 됩니다): ").strip()
     session = {"url": url, "allow_http": args.allow_http}
     result = call(session, "POST", "/login", {"id": user_id, "password": getpass.getpass("비밀번호: ")})
     session.update(token=result["token"], name=result["name"], admin=result["admin"])
@@ -234,6 +234,7 @@ INTRO = """
 =================================================="""
 
 GUIDE = """[사용법]
+  0. 동아리 홈페이지 계정으로 로그인합니다. 정회원으로 승인된 계정이어야 합니다.
   1. 'PVC 생성 신청'에서 OS, 크기, 용량, SSH 공개키를 고릅니다.
   2. 매주 월요일 09:00에 자동 승인됩니다. 관리자가 먼저 승인하거나 반려할 수도 있습니다.
   3. 준비되면 이메일이 옵니다. '내 신청과 접속 방법'에 나오는 ssh 명령으로 접속하세요.
@@ -349,7 +350,7 @@ def main(argv=None):
 
     p = add(commands, "login", login, "동아리 계정으로 로그인")
     p.add_argument("--url", help="서버 주소")
-    p.add_argument("--id", help="학번")
+    p.add_argument("--id", help="홈페이지 아이디 또는 학번")
     p.add_argument("--allow-http", action="store_true", help="암호화되지 않은 주소 허용 (시험용)")
     add(commands, "logout", logout, "로그아웃")
     p = add(commands, "request", request, "PVC 신청 (옵션을 빼면 하나씩 묻는다)")

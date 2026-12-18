@@ -11,6 +11,7 @@ from pathlib import Path
 import provision
 import tuxpvc
 from members import Member, SqliteMembers, WebsiteMembers
+import server
 from server import App, make_handler
 from service import DAY, KST, WEEK, Refused, Service, last_renewal
 
@@ -269,7 +270,7 @@ assert "(관리자)" in sign_in("boss", "boss-password")
 assert "kim" in cli("admin", "list") and "승인했습니다" in cli("admin", "approve", "1")
 run(s)
 sign_in("kim", "kim-password")
-assert "접속: ssh -J" in cli("status") and "연장했습니다" in cli("extend")
+assert "같은 공유기 안에서: ssh -J" in cli("status") and "접속 (어디서나)" in cli("status") and "연장했습니다" in cli("extend")
 
 # 13. 메뉴: 번호만으로 로그인, 신청, 용량, 관리자 승인까지
 (TMP / "home" / ".ssh").mkdir()
@@ -295,17 +296,17 @@ def play(*answers, password=None):
 
 members.add("lee", "이", "l@x.y", False, "lee-password")
 cli("logout")
-screen = play("1", "", "8")
+screen = play("1", "", "9")
 assert "일주일 단위로" in screen and "[사용법]" in screen and "감사합니다" in screen
-screen = play("2", "lee", "9", "1", "1", "99", "5", "1", "y", "", "3", "", "6", "n", "", "8", password="lee-password")
+screen = play("2", "lee", "9", "1", "1", "99", "5", "1", "y", "", "3", "", "7", "n", "", "9", password="lee-password")
 assert "먼저 로그인" in screen and "목록에 있는 번호" in screen and "사이의 정수" in screen
 assert "자동 승인됩니다" in screen and "지금 신청할 수 있는 용량" in screen and "[관리자]" not in screen
 assert state(s, "lee") == "pending"
-assert "연장할 수 있는 볼륨이 없습니다" in play("5", "y", "", "8")   # 오류가 나도 메뉴로 돌아온다
+assert "연장할 수 있는 볼륨이 없습니다" in play("6", "y", "", "9")   # 오류가 나도 메뉴로 돌아온다
 t.now += DAY
-assert "만료되었습니다" in play("4", "lee", "", "8", password="lee-password")
+assert "만료되었습니다" in play("4", "lee", "", "9", password="lee-password")
 cli("logout")
-screen = play("7", "boss", "", "8", "1", "", "9", "", "11", password="boss-password")
+screen = play("8", "boss", "", "9", "1", "", "10", "", "12", password="boss-password")
 assert "[관리자] 즉시 승인" in screen and "승인했습니다" in screen and "처리할 신청이 없습니다" in screen
 assert state(s, "lee") == "approved"
 for _ in range(5):
@@ -364,5 +365,118 @@ try:
     raise SystemExit("http 주소를 받아들임")
 except ValueError:
     pass
+
+# 15. SSH 중계: HTTPS(여기서는 HTTP) 안의 WebSocket으로 jump host까지. jump host 대신 받은 것을 돌려주는 서버
+import os
+import socket
+import socketserver
+import time
+
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(65536):
+            self.request.sendall(data)
+
+
+echo = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo)
+echo.daemon_threads = True
+threading.Thread(target=echo.serve_forever, daemon=True).start()
+server.PING_SECONDS = 0.2
+relay_app = App(s, members, "/pvc", jump=("127.0.0.1", echo.server_address[1]))
+web2 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(relay_app))
+web2.daemon_threads = True
+threading.Thread(target=web2.serve_forever, daemon=True).start()
+url2 = f"http://127.0.0.1:{web2.server_port}/pvc"
+assert "로그인했습니다" in cli("login", "--url", url2, "--id", "kim", password="kim-password")
+session = json.loads(tuxpvc.SESSION.read_text())
+
+
+def through_tunnel(payload, wait=0.0, who=None):
+    """pump에 payload를 넣고, 돌아온 것을 받는다. wait초 동안 연결을 열어 둔다 (ping이 오가는 동안)."""
+    read_end, write_end = os.pipe()
+    out = io.BytesIO()
+    worker = threading.Thread(target=tuxpvc.pump, args=(who or session, os.fdopen(read_end, "rb"), out))
+    worker.start()
+    time.sleep(wait)
+    os.write(write_end, payload)
+    for _ in range(100):
+        if len(out.getvalue()) >= len(payload):
+            break
+        time.sleep(0.02)
+    os.close(write_end)
+    worker.join(5)
+    assert not worker.is_alive()
+    return out.getvalue()
+
+
+big = os.urandom(300_000)                      # 프레임 여러 개로 나뉘는 크기
+assert through_tunnel(b"SSH-2.0-test\r\n") == b"SSH-2.0-test\r\n"
+assert through_tunnel(big) == big
+assert through_tunnel(b"after pings", wait=0.7) == b"after pings"   # ping/pong이 오간 뒤에도 그대로
+for _ in range(50):
+    if not relay_app.tunnels:
+        break
+    time.sleep(0.02)
+assert relay_app.tunnels == {}                  # 끝나면 접속 수를 돌려놓는다
+
+
+def tunnel_error(who):
+    try:
+        tuxpvc.open_tunnel(who)
+    except SystemExit as stop:
+        return stop
+    raise AssertionError("열리면 안 되는 중계가 열림")
+
+
+assert isinstance(tunnel_error({"url": url2}), tuxpvc.LoginNeeded)                  # 로그인 안 함
+assert isinstance(tunnel_error({"url": url2, "token": "made-up"}), tuxpvc.LoginNeeded)
+assert "없는 주소" in str(tunnel_error({"url": url2 + "/x", "token": session["token"]}).code)
+cli("login", "--url", url2, "--id", "lee", password="lee-password")
+assert "사용 중인 환경이 없습니다" in str(tunnel_error(json.loads(tuxpvc.SESSION.read_text())).code)  # 승인만 됨
+held = [tuxpvc.open_tunnel(session) for _ in range(server.TUNNELS_PER_USER)]
+assert "동시에 열 수 있는" in str(tunnel_error(session).code)
+for sock, reader in held:
+    reader.close()
+    sock.close()
+
+
+def drained():
+    for _ in range(100):
+        if not relay_app.tunnels:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+assert drained()
+dead = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(App(s, members, "/pvc", jump=("127.0.0.1", 1))))
+threading.Thread(target=dead.serve_forever, daemon=True).start()
+assert "jump host에 연결할 수 없습니다" in str(
+    tunnel_error({"url": f"http://127.0.0.1:{dead.server_port}/pvc", "token": session["token"]}).code)
+raw = socket.create_connection(("127.0.0.1", web2.server_port))  # 마스크 없는 프레임은 끊는다
+raw.sendall(b"GET /pvc/ssh HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            b"Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n"
+            b"Authorization: Bearer " + session["token"].encode() + b"\r\n\r\n")
+raw.settimeout(3)
+assert b" 101 " in raw.recv(4096)
+raw.sendall(b"\x82\x03abc")
+rest = b""
+while chunk := raw.recv(4096):
+    rest += chunk
+assert rest in (b"", b"\x88\x00")
+raw.close()
+assert drained()
+
+# 16. ssh 설정 파일
+tuxpvc.SESSION.write_text(json.dumps(session))
+printed = cli("ssh", "--print-config")
+assert "HostName ssh.u-dev-kim.svc.cluster.local" in printed and "ProxyJump tux-jump" in printed
+assert "proxy" in printed and "User rocky" in printed
+made = tuxpvc.ssh_config({"host": "h", "login": "u", "user_id": "kim"}, "~/k", "/usr/bin/ssh", Path("/a b%/cfg"))
+assert '-F "/a b%%/cfg" -W %h:%p tux-jump' in made and "IdentitiesOnly yes" in made and "ProxyJump" not in made
+web2.shutdown()
+dead.shutdown()
+echo.shutdown()
 
 print("모든 확인 통과")

@@ -2,14 +2,22 @@
 """TUX Cloud PVC 신청 CLI. 사용자 PC에서 돈다. Python 3.10 이상만 있으면 되고 설치할 라이브러리가 없다.
 
 python tuxpvc.py 만 실행하면 메뉴가 나온다. 아래 명령을 바로 쓸 수도 있다.
-사용자: login, request, status, extend, cancel, logout
+사용자: login, request, status, ssh, extend, cancel, logout
 관리자: admin list [--all], admin approve 번호, admin reject 번호 --reason "사유"
 """
 import argparse
+import base64
 import getpass
+import hashlib
 import json
 import os
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -18,6 +26,9 @@ from urllib.parse import urlsplit
 
 DEFAULT_URL = os.environ.get("TUXPVC_URL", "https://tux.cbnu.ac.kr/pvc")
 SESSION = Path.home() / ".config" / "tuxpvc" / "session.json"
+SSH_CONFIG = SESSION.parent / "ssh_config"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_FRAME = 1 << 20
 KST = timezone(timedelta(hours=9))
 STATES = {"pending": "승인 대기", "waiting": "용량 예약", "approved": "승인됨", "creating": "만드는 중",
           "binding": "준비 중", "active": "사용 중", "deleting": "삭제 중", "expired": "만료", "rejected": "반려",
@@ -181,6 +192,173 @@ def capacity(args):
     show_capacity(call(load_session(), "GET", "/options"))
 
 
+# ---------- SSH 중계 (홈페이지 HTTPS 안으로 SSH를 실어 보낸다) ----------
+def ws_xor(data, key):
+    if not data:
+        return data
+    pad = (key * (len(data) // 4 + 1))[:len(data)]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(pad, "big")).to_bytes(len(data), "big")
+
+
+def ws_frame(opcode, payload):
+    """클라이언트가 보내는 WebSocket 프레임 (규칙상 항상 마스크를 씌운다)."""
+    size = len(payload)
+    head = bytes([0x80 | opcode])
+    if size < 126:
+        head += bytes([0x80 | size])
+    elif size < 65536:
+        head += bytes([0x80 | 126]) + struct.pack("!H", size)
+    else:
+        head += bytes([0x80 | 127]) + struct.pack("!Q", size)
+    key = os.urandom(4)
+    return head + key + ws_xor(payload, key)
+
+
+def ws_read(reader):
+    """서버가 보낸 프레임 하나 (마스크 없음)를 (opcode, 내용)으로 읽는다."""
+    def exact(n):
+        data = reader.read(n)
+        if len(data) != n:
+            raise EOFError
+        return data
+
+    first, second = exact(2)
+    size = second & 0x7F
+    if size == 126:
+        size = struct.unpack("!H", exact(2))[0]
+    elif size == 127:
+        size = struct.unpack("!Q", exact(8))[0]
+    if size > MAX_FRAME or second & 0x80:
+        raise ValueError
+    return first & 0x0F, exact(size)
+
+
+def open_tunnel(session):
+    """서버의 /ssh를 WebSocket으로 연다. (소켓, 읽기용 파일)을 돌려준다."""
+    parts = urlsplit(session["url"])
+    secure = parts.scheme == "https"
+    port = parts.port or (443 if secure else 80)
+    try:
+        sock = socket.create_connection((parts.hostname, port), timeout=20)
+        if secure:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((f"GET {parts.path.rstrip('/')}/ssh HTTP/1.1\r\nHost: {parts.netloc}\r\n"
+                      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                      f"Authorization: Bearer {session.get('token', '')}\r\nUser-Agent: tuxpvc\r\n\r\n").encode())
+        reader = sock.makefile("rb")
+        status_line = reader.readline(1024).decode("latin-1").split()
+        headers = {}
+        for _ in range(100):
+            line = reader.readline(8192).decode("latin-1").strip()
+            if not line:
+                break
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        code = int(status_line[1]) if len(status_line) > 1 and status_line[1].isdigit() else 0
+        if code != 101:
+            size = int(headers.get("content-length", "0") or 0)
+            try:
+                reason = json.loads(reader.read(min(size, 16384)))["error"]
+            except (ValueError, KeyError, TypeError):
+                reason = f"서버가 {code}로 답했습니다"
+            sock.close()
+            if code == 401:
+                raise LoginNeeded(f"{reason}. 먼저 python tuxpvc.py login 을 실행하세요")
+            sys.exit(f"오류: {reason}")
+        expected = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        if headers.get("sec-websocket-accept") != expected:
+            sock.close()
+            sys.exit("오류: 서버의 응답이 WebSocket이 아닙니다. 홈페이지의 /pvc/ssh 설정을 확인하세요")
+    except OSError as error:
+        sys.exit(f"오류: 서버에 연결할 수 없습니다 ({error})")
+    sock.settimeout(None)
+    return sock, reader
+
+
+def pump(session, inp, out):
+    """inp에서 읽은 것을 서버로, 서버에서 온 것을 out으로 보낸다. 어느 한쪽이 끝나면 끝난다."""
+    sock, reader = open_tunnel(session)
+    lock = threading.Lock()
+
+    def send(opcode, data=b""):
+        with lock:
+            sock.sendall(ws_frame(opcode, data))
+
+    def upload():
+        read = getattr(inp, "read1", inp.read)
+        try:
+            while data := read(65536):
+                send(2, data)
+            send(8)
+        except (OSError, ValueError):
+            pass
+
+    threading.Thread(target=upload, daemon=True).start()
+    try:
+        while True:
+            opcode, data = ws_read(reader)
+            if opcode in (0, 1, 2):
+                out.write(data)
+                out.flush()
+            elif opcode == 9:
+                send(10, data)
+            elif opcode == 8:
+                break
+    except (EOFError, OSError, ValueError):
+        pass
+    finally:
+        reader.close()   # makefile로 만든 파일까지 닫아야 연결이 실제로 끊긴다
+        sock.close()
+
+
+def proxy(args):
+    """ssh의 ProxyCommand로 불린다. 표준 입출력을 서버의 jump host 중계에 잇는다."""
+    pump(load_session(), sys.stdin.buffer, sys.stdout.buffer)
+
+
+def quote(path):
+    return '"' + str(path).replace("%", "%%") + '"'
+
+
+def ssh_config(item, identity=None, program=None, path=None):
+    """이 환경에 접속하는 ssh 설정. jump host까지는 ProxyCommand(이 파일의 proxy)가 HTTPS로 잇는다.
+
+    program·path를 주면(이 프로그램이 만든 파일을 ssh -F로 쓸 때) 두 번째 구간을 경로를 따옴표로 감싼 ProxyCommand로
+    적는다. ProxyJump는 -F의 경로를 따옴표 없이 넘겨 경로에 공백이 있으면 깨진다.
+    """
+    script = Path(__file__).resolve()
+    key = f"    IdentityFile {quote(Path(identity).expanduser())}\n    IdentitiesOnly yes\n" if identity else ""
+    hop = (f"ProxyCommand {quote(program)} -F {quote(path)} -W %h:%p tux-jump" if path else "ProxyJump tux-jump")
+    return (f"Host tux-jump\n    HostName tux-jump\n    User jump\n    HostKeyAlias tux-jump\n"
+            f"    ProxyCommand {quote(sys.executable)} {quote(script)} proxy\n    ServerAliveInterval 30\n{key}\n"
+            f"Host tux-env\n    HostName {item['host']}\n    User {item['login']}\n"
+            f"    HostKeyAlias tux-{item['user_id']}\n    {hop}\n    ServerAliveInterval 30\n{key}")
+
+
+def connect(args):
+    """사용 중인 내 환경에 SSH로 접속한다. 홈페이지 주소(HTTPS)가 열리는 곳이면 어디서나 된다."""
+    session = load_session()
+    active = [x for x in call(session, "GET", "/requests") if x["state"] == "active"]
+    if not active:
+        sys.exit("사용 중인 환경이 없습니다. 승인되어 '사용 중'이 된 뒤에 접속하세요")
+    if args.print_config:
+        print("# ~/.ssh/config 에 붙여 넣으면 ssh tux-env 나 VS Code Remote-SSH로도 접속할 수 있습니다")
+        print(ssh_config(active[0], args.identity))
+        return
+    program = shutil.which("ssh")
+    if not program:
+        sys.exit("ssh 프로그램을 찾을 수 없습니다. Windows는 설정 > 선택적 기능에서 'OpenSSH 클라이언트'를 설치하세요")
+    SSH_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    SSH_CONFIG.write_text(ssh_config(active[0], args.identity, program, SSH_CONFIG), encoding="utf-8")
+    print(f"{active[0]['login']}@{active[0]['host']} 에 접속합니다. 끝내려면 exit")
+    print("처음 접속하면 서버 키를 믿을지 두 번 묻습니다. yes를 입력하세요")
+    code = subprocess.call([program, "-F", str(SSH_CONFIG), "tux-env"])
+    if code not in (0, 130):
+        print(f"ssh가 오류로 끝났습니다 (코드 {code}). 키 파일이 기본 위치가 아니면 --identity 키파일 을 붙이세요")
+
+
 def show(item, person=False):
     who = f" {item['user_id']} {item['name']}" if person else ""
     print(f"[{item['id']}]{who}  {STATES.get(item['state'], item['state'])}  "
@@ -189,7 +367,8 @@ def show(item, person=False):
     if item["message"]:
         print(f"     안내: {item['message']}")
     if item["ssh"] and not person:
-        print(f"     접속: {item['ssh']}")
+        print("     접속 (어디서나): python tuxpvc.py ssh")
+        print(f"     같은 공유기 안에서: {item['ssh']}")
 
 
 def status(args):
@@ -237,7 +416,8 @@ GUIDE = """[사용법]
   0. 동아리 홈페이지 계정으로 로그인합니다. 정회원으로 승인된 계정이어야 합니다.
   1. 'PVC 생성 신청'에서 OS, 크기, 용량, SSH 공개키를 고릅니다.
   2. 매주 월요일 09:00에 자동 승인됩니다. 관리자가 먼저 승인하거나 반려할 수도 있습니다.
-  3. 준비되면 이메일이 옵니다. '내 신청과 접속 방법'에 나오는 ssh 명령으로 접속하세요.
+  3. 준비되면 이메일이 옵니다. '내 환경에 SSH 접속'을 고르면 어디서나 접속됩니다.
+     (ssh 프로그램이 필요합니다. Windows 10 이후에는 대부분 들어 있습니다)
   4. 만료 전에 '일주일 연장'을 하면 자료를 그대로 두고 계속 쓸 수 있습니다.
 
 [꼭 알아 두세요]
@@ -247,7 +427,7 @@ GUIDE = """[사용법]
   - 한 사람이 하나만 신청하거나 쓸 수 있습니다."""
 
 BLANK = argparse.Namespace(url=None, id=None, allow_http=False, os=None, size=None, storage=None, key_file=None,
-                           yes=False, all=False)
+                           yes=False, all=False, identity=None, print_config=False)
 
 
 def guide(args):
@@ -298,7 +478,8 @@ def menu():
             session = {}
         signed_in = bool(session.get("token"))
         items = [(guide, "사용법"), (request, "PVC 생성 신청"), (capacity, "남은 용량 확인"),
-                 (status, "내 신청과 접속 방법"), (menu_extend, "일주일 연장"), (menu_cancel, "신청 취소")]
+                 (status, "내 신청과 접속 방법"), (connect, "내 환경에 SSH 접속"), (menu_extend, "일주일 연장"),
+                 (menu_cancel, "신청 취소")]
         if session.get("admin"):
             items += [(admin_list, "[관리자] 신청 목록"), (menu_approve, "[관리자] 즉시 승인"),
                       (menu_reject, "[관리자] 반려")]
@@ -361,6 +542,10 @@ def main(argv=None):
     p.add_argument("--yes", action="store_true", help="다시 묻지 않고 신청")
     add(commands, "capacity", capacity, "남은 용량 확인")
     add(commands, "status", status, "내 신청과 접속 명령 보기")
+    p = add(commands, "ssh", connect, "내 환경에 SSH 접속 (홈페이지 주소가 열리는 곳이면 어디서나)")
+    p.add_argument("--identity", help="SSH 개인키 파일 (기본 위치가 아닐 때)")
+    p.add_argument("--print-config", action="store_true", help="~/.ssh/config용 설정만 출력 (VS Code 등)")
+    add(commands, "proxy", proxy, "ssh가 내부에서 쓰는 중계 (직접 쓰지 않음)")
     add(commands, "extend", extend, "일주일 연장")
     add(commands, "cancel", cancel, "승인 전 신청 취소")
 

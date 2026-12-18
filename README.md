@@ -78,6 +78,38 @@ python tuxpvc.py admin approve 3
 python tuxpvc.py admin reject 3 --reason "용도를 적어 주세요"
 ```
 
+## 어디서나 SSH 접속 (홈페이지 HTTPS 안으로 SSH 전달)
+
+부원은 `python tuxpvc.py ssh`(메뉴: 내 환경에 SSH 접속)로 접속한다. 홈페이지 주소가 열리는 곳이면 어디서나 되고,
+게이트웨이 포트포워딩이나 새 포트가 필요 없다.
+
+```
+부원 PC ssh ─ProxyCommand─ tuxpvc.py proxy ─HTTPS 443 /pvc/ssh─▶ 홈페이지 nginx ═터널═▶ PVC 서버 ─▶ jump host ─▶ 학생 환경
+```
+
+- PVC 서버는 로그인했고 '사용 중'인 환경이 있는 회원에게만 중계를 열고, 한 사람 4개·전체 64개까지 받는다.
+- 중계는 바이트만 넘긴다. SSH 암호화는 부원 PC와 학생 환경 사이에서 끝나므로 홈페이지 서버와 PVC 서버는 내용을 못 본다.
+- 부원 PC에는 Python과 ssh 프로그램만 있으면 된다. `python tuxpvc.py ssh --print-config`는 VS Code Remote-SSH용 설정을 출력한다.
+
+홈페이지 서버 nginx의 443 `server` 블록, `location /pvc/` 위에 더한다 (`=`가 붙어 순서와 상관없이 먼저 맞는다).
+
+```nginx
+location = /pvc/ssh {
+    allow 10.0.0.0/8;      # 학교망만 허용 (키 교체 후 이 두 줄을 지움)
+    deny all;
+    proxy_pass http://127.0.0.1:18080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_buffering off;
+    proxy_read_timeout 300s;   # 서버가 30초마다 ping을 보내므로 쓰지 않는 동안에도 끊기지 않는다
+    proxy_send_timeout 300s;
+}
+```
+
+PVC 서버 환경 변수 `TUX_JUMP_INTERNAL`(기본 `jump-host.tux-dev.svc.cluster.local:22`)이 중계가 연결할 jump host다.
+
 ## 규칙
 
 - 갱신일은 월요일 09:00 (한국 시간). 예약을 먼저, 그다음 일반 신청을 신청 순서대로 승인한다.

@@ -189,7 +189,16 @@ class Service:
 
     def public(self, row):
         keys = ("id", "user_id", "name", "os", "size", "storage", "state", "message", "created_at", "expires_at")
-        return {key: row[key] for key in keys} | {"ssh": self.ssh(row) if row["state"] == "active" else None}
+        result = {key: row[key] for key in keys} | {"ssh": None, "login": None, "host": None}
+        if row["state"] == "active":   # 접속에 필요한 것: 로그인 계정과 클러스터 안의 주소
+            target = provision.destination(f"u-dev-{row['user_id']}").removesuffix(":22")
+            result |= {"ssh": self.ssh(row), "login": provision.IMAGES[row["os"]]["user"], "host": target}
+        return result
+
+    def has_active(self, user_id):
+        with self.tx() as db:
+            return bool(db.execute("SELECT 1 FROM volumes WHERE user_id = ? AND state = 'active'",
+                                   (user_id,)).fetchone())
 
     def cancel(self, user_id):
         with self.tx() as db:
@@ -335,7 +344,8 @@ class Service:
             expires = row["expires_at"] if row["expires_at"] and row["expires_at"] > now else now + WEEK
             self.move(db, row["id"], "binding", "active", message="", expires_at=expires, reminded=0)
             self.mail(db, row, "볼륨이 준비되었습니다",
-                      f"용량: {row['storage']}GiB\n만료: {show_time(expires)}\n접속: {self.ssh(row)}\n\n"
+                      f"용량: {row['storage']}GiB\n만료: {show_time(expires)}\n"
+                      f"접속 (어디서나): python tuxpvc.py ssh\n같은 공유기 안에서는: {self.ssh(row)}\n\n"
                       "더 쓰려면 만료 전에 tuxpvc extend 로 연장하세요. 만료되면 자료가 삭제됩니다.")
 
     def send_mails(self, send):

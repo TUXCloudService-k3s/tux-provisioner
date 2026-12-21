@@ -10,6 +10,9 @@ on:
       - service.py
       - cluster.py
       - members.py
+      - tuxpvc.py
+      - install.sh
+      - install.ps1
       - templates/**
       - requirements.txt
       - test_provision.py
@@ -40,6 +43,6 @@ jobs:
       - run: docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python "$IMAGE" test_provision.py
       - run: docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python "$IMAGE" test_service.py
       # 올리기 전 확인 ②: 이미지에 넣은 파일만으로 서버가 불러와지는가 (Dockerfile에서 빠뜨린 파일 확인)
-      - run: docker run --rm --entrypoint python "$IMAGE" -c "import server, cluster"
+      - run: docker run --rm --entrypoint python "$IMAGE" -c "import server, cluster, tuxpvc; [open(f) for f in ('install.sh', 'install.ps1')]"
       # 확인을 통과했을 때만 레지스트리에 올린다 (앞 단계가 실패하면 여기까지 오지 않음)
       - run: docker push "$IMAGE"

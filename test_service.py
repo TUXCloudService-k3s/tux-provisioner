@@ -347,12 +347,22 @@ class Site(BaseHTTPRequestHandler):
 
 site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
 threading.Thread(target=site.serve_forever, daemon=True).start()
-w = WebsiteMembers(f"http://127.0.0.1:{site.server_port}", str(TMP / "links.db"))
+w = WebsiteMembers(f"http://127.0.0.1:{site.server_port}", str(TMP / "links.db"), admins=["2023001"])
 assert w.authenticate("alice", "wrong") is None and w.authenticate("nobody", "x") is None
-assert w.authenticate("alice", "pw-alice") == Member("2023001", "alice", "alice@x.y", False) == w.find("2023001")
+assert w.find("2023001") is None                                    # 목록에 있어도 로그인 전에는 회원이 아님
+assert w.authenticate("alice", "pw-alice") == Member("2023001", "alice", "alice@x.y", True) == w.find("2023001")
 assert w.authenticate("2023001", "pw-alice").id == "2023001"   # 두 번째부터는 학번으로도
 assert w.authenticate("2023001", "pw-2023001") is None         # 남의 학번을 아이디로 만든 계정은 통하지 않는다
-assert w.authenticate("chief", "pw-chief").admin
+assert w.authenticate("chief", "pw-chief").admin                   # 홈페이지 ADMIN은 언제나 PVC 관리자
+plain = WebsiteMembers(w.url, w.path)                                # 목록 없이 다시 켠 서버
+assert not plain.find("2023001").admin and plain.find("2023004").admin   # 목록에서 빼면 바로 일반 회원, ADMIN은 그대로
+from members import admin_list
+assert admin_list(" 2022078019, 2023001 ,,2023002 2023003") == ["2022078019", "2023001", "2023002", "2023003"]
+try:
+    WebsiteMembers("https://x.y", None, admins=["Bad_ID"])
+    raise SystemExit("모양이 틀린 관리자 학번을 받아들임")
+except provision.InputError:
+    pass
 assert "정회원" in refused(w.authenticate, "guest", "pw-guest")
 assert "학번이 비어" in refused(w.authenticate, "empty", "pw-empty")
 site_users["mallory"]["studentNumber"] = "2023001"             # 내 정보에서 학번을 남의 것으로 고침

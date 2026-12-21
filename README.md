@@ -30,6 +30,7 @@
 - { name: TUX_CAPACITY_GIB, value: "70" }
 - { name: TUX_BASE_PATH, value: "/pvc" }     # https://tux.cbnu.ac.kr/pvc
 - { name: TUX_SITE_URL, value: "https://tux.cbnu.ac.kr" }   # 로그인 확인
+- { name: TUX_ADMINS, value: "2022078019" }   # 홈페이지 ADMIN 말고 더할 PVC 관리자 학번, 쉼표로 구분
 - { name: TUX_SMTP_HOST, value: "smtp.gmail.com" }
 - { name: TUX_MAIL_FROM, value: "tux@example.com" }
 - { name: TUX_SMTP_USER, value: "tux@example.com" }

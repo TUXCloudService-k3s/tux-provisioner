@@ -5,6 +5,7 @@
   TUX_DB            신청 DB 파일 (기본 /data/requests.db)
   TUX_SITE_URL      동아리 홈페이지 주소. 예: https://tux.cbnu.ac.kr  (없으면 시험용 회원 DB를 쓴다)
   TUX_MEMBERS_DB    회원 연결 정보를 담는 파일 (기본 /data/members.db)
+  TUX_ADMINS        홈페이지 ADMIN 말고도 PVC 관리자로 둘 학번, 쉼표로 구분. 예: 2022078019,2023001
   TUX_CAPACITY_GIB  사용자에게 나눠 줄 전체 용량 (기본 70)
   TUX_BASE_PATH     웹사이트 주소 뒤에 붙는 경로. 예: /pvc  (기본 없음)
   TUX_JUMP_ADDRESS  같은 공유기 안에서 쓰는 SSH 입구 (기본 192.168.1.201:30022)

@@ -88,13 +88,19 @@ class WebsiteMembers:
     홈페이지의 학번은 회원이 직접 고칠 수 있고 중복도 막지 않는다. 그래서 처음 로그인할 때 '학번 ↔ 홈페이지 회원 번호'를
     묶어 두고, 그 뒤에 어긋나면 거절한다. 묶인 뒤에는 아이디 대신 학번으로도 로그인할 수 있다.
     이름·이메일·권한은 로그인할 때마다 새로 받는다. 탈퇴·차단은 늦어도 세션이 끝날 때(12시간) 반영된다.
+
+    PVC 관리자 = 홈페이지 ADMIN 전원 + admins(환경 변수 TUX_ADMINS의 학번 목록).
+    목록으로는 홈페이지 권한을 주지 않고도 PVC 승인만 맡길 학생을 더할 수 있다.
+    - 홈페이지 ADMIN 여부는 로그인할 때 받아 둔다. 홈페이지에서 권한이 바뀌면 다시 로그인해야 반영된다.
+    - 목록은 요청마다 다시 보므로, 바꾸고 서버를 다시 시작하면 다시 로그인하지 않아도 바로 반영된다.
     """
 
-    def __init__(self, url, path=PATH):
+    def __init__(self, url, path=PATH, admins=()):
         parts = urlsplit(url)
         if parts.scheme != "https" and parts.hostname not in ("localhost", "127.0.0.1"):
             raise ValueError("TUX_SITE_URL은 https 주소여야 합니다")
         self.url, self.path = url.rstrip("/"), path
+        self.admins = frozenset(provision.check_user_id(a) for a in admins)
         self.opener = urllib.request.build_opener(NoRedirect)
         if path:
             with closing(sqlite3.connect(path)) as db, db:
@@ -152,12 +158,17 @@ class WebsiteMembers:
     def find(self, user_id):
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT id, name, email, admin FROM links WHERE id = ?", (user_id,)).fetchone()
-        return row and Member(row[0], row[1], row[2], bool(row[3]))
+        return row and Member(row[0], row[1], row[2], bool(row[3]) or row[0] in self.admins)
+
+
+def admin_list(text):
+    """'2022078019, 2023001' 같은 글을 학번 목록으로. 모양이 틀린 학번이 있으면 서버가 켜지지 않는다."""
+    return [part.strip() for part in text.replace(" ", ",").split(",") if part.strip()]
 
 
 def open_members():
     url = os.environ.get("TUX_SITE_URL")
-    return WebsiteMembers(url) if url else SqliteMembers()
+    return WebsiteMembers(url, admins=admin_list(os.environ.get("TUX_ADMINS", ""))) if url else SqliteMembers()
 
 
 if __name__ == "__main__":
@@ -174,8 +185,10 @@ if __name__ == "__main__":
         found = site.ask_site(input("홈페이지 아이디: ").strip(), getpass.getpass("비밀번호: "))
         if not found:
             raise SystemExit("아이디나 비밀번호가 맞지 않습니다")
-        print(f"성공: 권한 {found['role']}, 학번 {'있음' if found.get('studentNumber') else '없음'}, "
-              f"이메일 {'있음' if '@' in (found.get('email') or '') else '없음'}")
+        admins = admin_list(os.environ.get("TUX_ADMINS", ""))
+        print(f"성공: 홈페이지 권한 {found['role']}, 학번 {'있음' if found.get('studentNumber') else '없음'}, "
+              f"이메일 {'있음' if '@' in (found.get('email') or '') else '없음'}, "
+              f"PVC 관리자 {'예' if found['role'] == 'ADMIN' or (found.get('studentNumber') or '').strip() in admins else '아니오'}")
         raise SystemExit
     secret = getpass.getpass("비밀번호: ")
     if len(secret) < 8 or secret != getpass.getpass("한 번 더: "):

@@ -1,6 +1,6 @@
 #!/bin/sh
 # TUX Cloud CLI 설치 (macOS, Linux, WSL). 사용법:
-#   curl -fsSL __TUXPVC_URL__/install.sh | sh
+#   curl -fsSL __TUXPVC_URL__/install | sh
 # 다시 실행하면 최신 버전으로 바뀐다. 설치 위치: ~/.local/share/tuxpvc, 실행 명령: ~/.local/bin/tuxpvc
 set -eu
 
@@ -23,7 +23,7 @@ fi
 command -v ssh >/dev/null 2>&1 || echo "참고: ssh 프로그램이 없습니다. 환경에 접속하려면 OpenSSH 클라이언트를 설치하세요." >&2
 
 mkdir -p "$APP" "$BIN"
-curl -fsSL "$BASE/tuxpvc.py" -o "$APP/tuxpvc.py.new"
+curl -fsSL "$BASE/client" -o "$APP/tuxpvc.py.new"
 "$PY" -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$APP/tuxpvc.py.new"  # 덜 받은 파일 거르기
 mv "$APP/tuxpvc.py.new" "$APP/tuxpvc.py"
 

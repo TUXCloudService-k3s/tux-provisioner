@@ -1,5 +1,5 @@
 # TUX Cloud CLI 설치 (Windows PowerShell). 사용법:
-#   irm __TUXPVC_URL__/install.ps1 | iex
+#   irm __TUXPVC_URL__/install-windows | iex
 # 다시 실행하면 최신 버전으로 바뀐다. 설치 위치: %LOCALAPPDATA%\tuxpvc
 $ErrorActionPreference = "Stop"
 $Base = if ($env:TUXPVC_URL) { $env:TUXPVC_URL } else { "__TUXPVC_URL__" }
@@ -27,7 +27,7 @@ if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
 
 New-Item -ItemType Directory -Force -Path $App | Out-Null
 $tmp = Join-Path $App "tuxpvc.py.new"
-Invoke-WebRequest -UseBasicParsing -Uri "$Base/tuxpvc.py" -OutFile $tmp
+Invoke-WebRequest -UseBasicParsing -Uri "$Base/client" -OutFile $tmp
 & $Py -c "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())" $tmp
 if ($LASTEXITCODE -ne 0) { Write-Host "받은 파일이 올바르지 않습니다. 다시 실행하세요."; return }
 Move-Item -Force $tmp (Join-Path $App "tuxpvc.py")

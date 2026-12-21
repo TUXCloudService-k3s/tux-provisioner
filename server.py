@@ -16,9 +16,10 @@
 
 이메일 설정 확인: python server.py test-mail 받는주소
 
-CLI 내려받기 (로그인 없이): {TUX_BASE_PATH}/install.sh, /install.ps1, /tuxpvc.py
-  curl -fsSL https://tux.cbnu.ac.kr/pvc/install.sh | sh        (macOS, Linux, WSL)
-  irm https://tux.cbnu.ac.kr/pvc/install.ps1 | iex             (Windows PowerShell)
+CLI 내려받기 (로그인 없이): {TUX_BASE_PATH}/install, /install-windows, /client
+  curl -fsSL https://tux.cbnu.ac.kr/pvc/install | sh            (macOS, Linux, WSL)
+  irm https://tux.cbnu.ac.kr/pvc/install-windows | iex          (Windows PowerShell)
+주소에 확장자를 붙이지 않는다: 홈페이지 nginx의 ModSecurity가 .sh 같은 주소를 403으로 막는다.
 
 SSH 중계: GET {TUX_BASE_PATH}/ssh 를 WebSocket으로 올리면, 로그인했고 사용 중인 환경이 있는 회원에 한해
 jump host로 바이트를 그대로 넘긴다. 홈페이지 HTTPS(443)만 열리는 곳에서도 SSH로 접속할 수 있게 하는 길이다.
@@ -101,9 +102,9 @@ def ws_read(reader, masked):
 
 HERE = Path(__file__).resolve().parent
 DOWNLOADS = {   # 주소 → (파일, 형식). 로그인 없이 받는다. 설치 스크립트의 __TUXPVC_URL__ 자리에 바깥 주소를 넣는다
-    "/tuxpvc.py": ("tuxpvc.py", "text/x-python; charset=utf-8"),
-    "/install.sh": ("install.sh", "text/x-shellscript; charset=utf-8"),
-    "/install.ps1": ("install.ps1", "text/plain; charset=utf-8"),
+    "/client": ("tuxpvc.py", "text/plain; charset=utf-8"),
+    "/install": ("install.sh", "text/plain; charset=utf-8"),
+    "/install-windows": ("install.ps1", "text/plain; charset=utf-8"),
 }
 
 

@@ -494,11 +494,11 @@ import urllib.request
 dl = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(App(s, members, "/pvc", public_url="https://club.example/pvc/")))
 threading.Thread(target=dl.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{dl.server_port}/pvc"
-got = urllib.request.urlopen(base + "/tuxpvc.py").read()
+got = urllib.request.urlopen(base + "/client").read()
 assert got == Path(tuxpvc.__file__).read_bytes()
-sh = urllib.request.urlopen(base + "/install.sh").read().decode()
+sh = urllib.request.urlopen(base + "/install").read().decode()
 assert 'BASE="${TUXPVC_URL:-https://club.example/pvc}"' in sh and "__TUXPVC_URL__" not in sh
-ps = urllib.request.urlopen(base + "/install.ps1")
+ps = urllib.request.urlopen(base + "/install-windows")
 assert "charset=utf-8" in ps.headers["Content-Type"] and "https://club.example/pvc" in ps.read().decode()
 try:
     urllib.request.urlopen(base + "/server.py")

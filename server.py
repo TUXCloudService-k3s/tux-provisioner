@@ -11,9 +11,14 @@
   TUX_JUMP_ADDRESS  같은 공유기 안에서 쓰는 SSH 입구 (기본 192.168.1.201:30022)
   TUX_JUMP_INTERNAL 중계가 연결할 jump host (기본 jump-host.tux-dev.svc.cluster.local:22)
   TUX_PORT          기본 8000
+  TUX_PUBLIC_URL    부원이 쓰는 바깥 주소. 설치 스크립트에 들어간다 (기본 https://tux.cbnu.ac.kr/pvc)
   TUX_SMTP_HOST, TUX_SMTP_PORT(587), TUX_SMTP_USER, TUX_SMTP_PASSWORD, TUX_MAIL_FROM
 
 이메일 설정 확인: python server.py test-mail 받는주소
+
+CLI 내려받기 (로그인 없이): {TUX_BASE_PATH}/install.sh, /install.ps1, /tuxpvc.py
+  curl -fsSL https://tux.cbnu.ac.kr/pvc/install.sh | sh        (macOS, Linux, WSL)
+  irm https://tux.cbnu.ac.kr/pvc/install.ps1 | iex             (Windows PowerShell)
 
 SSH 중계: GET {TUX_BASE_PATH}/ssh 를 WebSocket으로 올리면, 로그인했고 사용 중인 환경이 있는 회원에 한해
 jump host로 바이트를 그대로 넘긴다. 홈페이지 HTTPS(443)만 열리는 곳에서도 SSH로 접속할 수 있게 하는 길이다.
@@ -34,6 +39,7 @@ import threading
 import time
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import provision
 from members import open_members
@@ -93,6 +99,31 @@ def ws_read(reader, masked):
     return first & 0x0F, ws_xor(data, key) if key else data
 
 
+HERE = Path(__file__).resolve().parent
+DOWNLOADS = {   # 주소 → (파일, 형식). 로그인 없이 받는다. 설치 스크립트의 __TUXPVC_URL__ 자리에 바깥 주소를 넣는다
+    "/tuxpvc.py": ("tuxpvc.py", "text/x-python; charset=utf-8"),
+    "/install.sh": ("install.sh", "text/x-shellscript; charset=utf-8"),
+    "/install.ps1": ("install.ps1", "text/plain; charset=utf-8"),
+}
+
+
+class Download(bytes):
+    """JSON이 아니라 파일 그대로 보내는 응답."""
+    def __new__(cls, data, kind):
+        self = super().__new__(cls, data)
+        self.kind = kind
+        return self
+
+
+def download(path, public_url):
+    name, kind = DOWNLOADS[path]
+    try:
+        text = (HERE / name).read_text(encoding="utf-8")
+    except OSError:
+        raise HttpError(404, "없는 주소입니다") from None
+    return Download(text.replace("__TUXPVC_URL__", public_url).encode(), kind)
+
+
 class HttpError(Exception):
     def __init__(self, status, text):
         super().__init__(text)
@@ -114,8 +145,9 @@ class App:
     """요청을 알맞은 함수로 보낸다. 회원 확인과 관리자 확인은 모두 여기서 한다."""
 
     def __init__(self, service, members, base_path="", wake=lambda: None,
-                 jump=("jump-host.tux-dev.svc.cluster.local", 22)):
+                 jump=("jump-host.tux-dev.svc.cluster.local", 22), public_url="https://tux.cbnu.ac.kr/pvc"):
         self.service, self.members, self.wake, self.jump = service, members, wake, jump
+        self.public_url = public_url.rstrip("/")
         self.base = base_path.rstrip("/")
         self.fails, self.tunnels, self.lock = {}, {}, threading.Lock()
 
@@ -170,6 +202,8 @@ class App:
             return "ok"
         path = self.local_path(path)
         route = (method, path)
+        if method == "GET" and path in DOWNLOADS:
+            return download(path, self.public_url)
         if route == ("POST", "/login"):
             return self.login(data)
 
@@ -256,7 +290,17 @@ def make_handler(app):
             except Exception:
                 log.exception("요청 처리 실패")
                 status, result = 503, {"error": "서버나 클러스터에 문제가 있습니다. 잠시 뒤 다시 하세요"}
+            if isinstance(result, Download):
+                return self.send_file(result)
             self.reply(status, result)
+
+        def send_file(self, data):
+            self.send_response(200)
+            self.send_header("Content-Type", data.kind)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
 
         def do_GET(self):
             if self.headers.get("Upgrade", "").lower() == "websocket":
@@ -384,7 +428,8 @@ def main():
     wake = threading.Event()
     threading.Thread(target=work, args=(service, wake, mail_ready), daemon=True).start()
     host, _, port = os.environ.get("TUX_JUMP_INTERNAL", "jump-host.tux-dev.svc.cluster.local:22").rpartition(":")
-    app = App(service, open_members(), os.environ.get("TUX_BASE_PATH", ""), wake.set, (host, int(port)))
+    app = App(service, open_members(), os.environ.get("TUX_BASE_PATH", ""), wake.set, (host, int(port)),
+              os.environ.get("TUX_PUBLIC_URL", "https://tux.cbnu.ac.kr/pvc"))
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("TUX_PORT", "8000"))), make_handler(app)).serve_forever()
 
 

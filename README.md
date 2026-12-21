@@ -7,6 +7,7 @@
 | 파일 | 도는 곳 | 내용 |
 |---|---|---|
 | `tuxpvc.py` | 사용자·관리자 PC | CLI. Python 3.10 이상, 설치할 라이브러리 없음 |
+| `install.sh`, `install.ps1` | 사용자·관리자 PC | CLI 설치 스크립트. PVC 서버가 내려준다 |
 | `server.py` | main | JSON API, 로그인, 이메일, 작업자 |
 | `service.py` | main | 신청·승인·예약·연장·만료 규칙과 SQLite |
 | `cluster.py` | main | `provision.py`를 불러 만들고 지운다 |
@@ -58,6 +59,21 @@ location /pvc/ {
 
 SMTP는 587 포트의 STARTTLS를 쓴다. 웹사이트의 HTTPS 주소 중 `/pvc/`로 시작하는 요청을 경로를 유지한 채
 이 서비스로 넘긴다. 로그인 비밀번호가 지나가므로 바깥 주소는 반드시 HTTPS여야 한다.
+
+## 부원 PC에 설치
+
+PVC 서버가 CLI와 설치 스크립트를 로그인 없이 내려준다. 서버와 CLI 버전이 늘 같다. 다시 실행하면 업데이트된다.
+
+```bash
+curl -fsSL https://tux.cbnu.ac.kr/pvc/install.sh | sh        # macOS, Linux, WSL
+```
+```powershell
+irm https://tux.cbnu.ac.kr/pvc/install.ps1 | iex             # Windows PowerShell
+```
+
+설치하면 어디서나 `tuxpvc` 명령을 쓸 수 있다. 필요한 것: Python 3.10 이상, 접속하려면 ssh(OpenSSH 클라이언트).
+스크립트를 먼저 읽어 보고 싶으면 주소를 브라우저로 열거나 `curl -fsSL .../install.sh -o install.sh`로 받아 본 뒤 실행한다.
+스크립트에 들어가는 바깥 주소는 서버 설정 `TUX_PUBLIC_URL`(기본 `https://tux.cbnu.ac.kr/pvc`)이다.
 
 ## 명령
 

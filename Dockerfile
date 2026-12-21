@@ -7,7 +7,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY provision.py server.py service.py cluster.py members.py ./
+COPY provision.py server.py service.py cluster.py members.py tuxpvc.py install.sh install.ps1 ./
 COPY templates/ templates/
 
 USER 10001

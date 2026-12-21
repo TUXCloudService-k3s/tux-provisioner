@@ -489,4 +489,22 @@ web2.shutdown()
 dead.shutdown()
 echo.shutdown()
 
+# 17. CLI 내려받기: 로그인 없이, 설치 스크립트에는 바깥 주소가 들어간다
+import urllib.request
+dl = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(App(s, members, "/pvc", public_url="https://club.example/pvc/")))
+threading.Thread(target=dl.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{dl.server_port}/pvc"
+got = urllib.request.urlopen(base + "/tuxpvc.py").read()
+assert got == Path(tuxpvc.__file__).read_bytes()
+sh = urllib.request.urlopen(base + "/install.sh").read().decode()
+assert 'BASE="${TUXPVC_URL:-https://club.example/pvc}"' in sh and "__TUXPVC_URL__" not in sh
+ps = urllib.request.urlopen(base + "/install.ps1")
+assert "charset=utf-8" in ps.headers["Content-Type"] and "https://club.example/pvc" in ps.read().decode()
+try:
+    urllib.request.urlopen(base + "/server.py")
+    raise SystemExit("다른 파일이 내려받아짐")
+except urllib.error.HTTPError as error:
+    assert error.code == 401   # 목록에 없는 주소는 일반 API처럼 로그인을 요구할 뿐, 파일을 주지 않는다
+dl.shutdown()
+
 print("모든 확인 통과")

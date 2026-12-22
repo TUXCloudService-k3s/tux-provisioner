@@ -10,6 +10,7 @@ import argparse
 import base64
 import getpass
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -314,9 +315,102 @@ def pump(session, inp, out):
         sock.close()
 
 
+class Poller:
+    """HTTP 요청 방식 중계의 연결 하나. 같은 HTTPS 연결을 계속 쓴다 (매번 새로 열지 않는다)."""
+
+    def __init__(self, session):
+        parts = urlsplit(session["url"])
+        self.host, self.secure = parts.hostname, parts.scheme == "https"
+        self.port = parts.port or (443 if self.secure else 80)
+        self.base, self.token, self.conn = parts.path.rstrip("/"), session.get("token", ""), None
+
+    def post(self, path, data):
+        body = json.dumps(data).encode()
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}", "User-Agent": "tuxpvc"}
+        for attempt in (1, 2):   # 끊긴 연결을 다시 쓰려다 실패하면 한 번만 새로 연다
+            try:
+                if self.conn is None:
+                    self.conn = (http.client.HTTPSConnection(self.host, self.port, timeout=60,
+                                                             context=ssl.create_default_context())
+                                 if self.secure else http.client.HTTPConnection(self.host, self.port, timeout=60))
+                self.conn.request("POST", self.base + path, body, headers)
+                response = self.conn.getresponse()
+                raw = response.read()
+                break
+            except (OSError, http.client.HTTPException):
+                if self.conn:
+                    self.conn.close()
+                self.conn = None
+                if attempt == 2:
+                    raise
+        try:
+            result = json.loads(raw)
+        except ValueError:
+            sys.exit(f"오류: 서버가 {response.status}로 답했습니다")
+        if response.status == 401:
+            raise LoginNeeded(f"{result.get('error')}. 먼저 tuxpvc login 을 실행하세요")
+        if response.status != 200:
+            sys.exit(f"오류: {result.get('error', response.status)}")
+        return result
+
+    def close(self):
+        if self.conn:
+            self.conn.close()
+
+
+def poll_pump(session, inp, out):
+    """HTTP 요청만으로 inp → 서버, 서버 → out을 잇는다. 중간 장비가 WebSocket을 막는 곳에서도 된다.
+
+    보내는 쪽과 받는 쪽이 연결을 따로 써서, 받는 쪽이 기다리는 동안에도 키 입력이 바로 나간다.
+    """
+    try:
+        relay = Poller(session).post("/ssh/open", {})["id"]
+    except OSError as error:
+        sys.exit(f"오류: 서버에 연결할 수 없습니다 ({error})")
+    done = threading.Event()
+
+    def upload():
+        sender, read = Poller(session), getattr(inp, "read1", inp.read)
+        try:
+            while not done.is_set():
+                data = read(32 * 1024)
+                if not data:
+                    sender.post(f"/ssh/{relay}/eof", {})
+                    return
+                if sender.post(f"/ssh/{relay}/up", {"data": base64.b64encode(data).decode()})["end"]:
+                    return
+        except (OSError, ValueError, SystemExit, http.client.HTTPException):
+            done.set()
+        finally:
+            sender.close()
+
+    threading.Thread(target=upload, daemon=True).start()
+    receiver = Poller(session)
+    try:
+        while not done.is_set():
+            result = receiver.post(f"/ssh/{relay}/down", {})
+            if result.get("data"):
+                out.write(base64.b64decode(result["data"]))
+                out.flush()
+            if result.get("end"):
+                break
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    finally:
+        done.set()
+        try:
+            receiver.post(f"/ssh/{relay}/close", {})
+        except (OSError, ValueError, SystemExit, http.client.HTTPException):
+            pass
+        receiver.close()
+
+
 def proxy(args):
-    """ssh의 ProxyCommand로 불린다. 표준 입출력을 서버의 jump host 중계에 잇는다."""
-    pump(load_session(), sys.stdin.buffer, sys.stdout.buffer)
+    """ssh의 ProxyCommand로 불린다. 표준 입출력을 서버의 jump host 중계에 잇는다.
+
+    기본은 HTTP 요청 방식이다. 학교 앞단 장비가 WebSocket을 막지 않는 곳에서는 --websocket이 더 빠르다.
+    """
+    (pump if args.websocket else poll_pump)(load_session(), sys.stdin.buffer, sys.stdout.buffer)
 
 
 def quote(path):
@@ -569,7 +663,8 @@ def main(argv=None):
     p = add(commands, "ssh", connect, "내 환경에 SSH 접속 (홈페이지 주소가 열리는 곳이면 어디서나)")
     p.add_argument("--identity", help="SSH 개인키 파일 (기본 위치가 아닐 때)")
     p.add_argument("--print-config", action="store_true", help="~/.ssh/config용 설정만 출력 (VS Code 등)")
-    add(commands, "proxy", proxy, "ssh가 내부에서 쓰는 중계 (직접 쓰지 않음)")
+    p = add(commands, "proxy", proxy, "ssh가 내부에서 쓰는 중계 (직접 쓰지 않음)")
+    p.add_argument("--websocket", action="store_true", help="WebSocket 방식 (앞단 장비가 막지 않는 곳에서만)")
     add(commands, "extend", extend, "일주일 연장")
     add(commands, "cancel", cancel, "승인 전 신청 취소")
 

@@ -510,6 +510,57 @@ assert rest in (b"", b"\x88\x00")
 raw.close()
 assert drained()
 
+# 15-1. HTTP 요청 방식 중계 (기본): WebSocket을 막는 앞단 장비가 있어도 일반 JSON 요청만 쓴다
+server.RELAY_WAIT = 1
+
+
+def through_poll(payload, wait=0.0, who=None):
+    read_end, write_end = os.pipe()
+    out = io.BytesIO()
+    worker = threading.Thread(target=tuxpvc.poll_pump, args=(who or session, os.fdopen(read_end, "rb"), out))
+    worker.start()
+    time.sleep(wait)
+    os.write(write_end, payload)
+    for _ in range(300):
+        if len(out.getvalue()) >= len(payload):
+            break
+        time.sleep(0.02)
+    os.close(write_end)
+    worker.join(10)
+    assert not worker.is_alive()
+    return out.getvalue()
+
+
+assert through_poll(b"SSH-2.0-test\r\n") == b"SSH-2.0-test\r\n"
+assert through_poll(big) == big                                   # 32KB씩 여러 번
+assert through_poll(b"after waits", wait=2.5) == b"after waits"     # 받는 쪽이 여러 번 기다린 뒤에도
+assert drained() and not relay_app.relays                         # 끝나면 중계와 접속 수를 정리한다
+poller = tuxpvc.Poller(session)
+opened = [poller.post("/ssh/open", {})["id"] for _ in range(server.TUNNELS_PER_USER)]
+try:
+    poller.post("/ssh/open", {})
+    raise AssertionError("접속 수 제한을 넘음")
+except SystemExit as stop:
+    assert "동시에 열 수 있는" in str(stop.code)
+cli("login", "--url", url2, "--id", "lee", password="lee-password")
+other = tuxpvc.Poller(json.loads(tuxpvc.SESSION.read_text()))
+assert other.post(f"/ssh/{opened[0]}/down", {})["end"]             # 남의 중계 번호로는 아무것도 못 받음
+assert opened[0] in relay_app.relays                              # 그리고 남의 중계를 닫지도 못함
+for relay_id in opened:
+    poller.post(f"/ssh/{relay_id}/close", {})
+assert drained()
+try:
+    other.post("/ssh/open", {})
+    raise AssertionError("사용 중인 환경 없이 열림")
+except SystemExit as stop:
+    assert "사용 중인 환경이 없습니다" in str(stop.code)
+try:
+    tuxpvc.Poller({"url": url2}).post("/ssh/open", {})
+    raise AssertionError("로그인 없이 열림")
+except tuxpvc.LoginNeeded:
+    pass
+tuxpvc.SESSION.write_text(json.dumps(session))
+
 # 16. ssh 설정 파일
 tuxpvc.SESSION.write_text(json.dumps(session))
 printed = cli("ssh", "--print-config")

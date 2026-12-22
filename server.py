@@ -21,7 +21,11 @@ CLI 내려받기 (로그인 없이): {TUX_BASE_PATH}/install, /install-windows, 
   irm https://tux.cbnu.ac.kr/pvc/install-windows | iex          (Windows PowerShell)
 주소에 확장자를 붙이지 않는다: 홈페이지 nginx의 ModSecurity가 .sh 같은 주소를 403으로 막는다.
 
-SSH 중계: GET {TUX_BASE_PATH}/ssh 를 WebSocket으로 올리면, 로그인했고 사용 중인 환경이 있는 회원에 한해
+SSH 중계 (HTTP 요청 방식, 기본): POST {TUX_BASE_PATH}/ssh/open 으로 열고, /ssh/<번호>/up 으로 보내고,
+/ssh/<번호>/down 으로 받는다 (받을 것이 없으면 최대 15초 기다렸다 답한다). 모두 JSON + base64다.
+학교 앞단 장비가 WebSocket의 Upgrade 헤더를 빼고, 홈페이지 웹 방화벽이 JSON 말고는 요청 본문을 막기 때문이다.
+
+SSH 중계 (WebSocket 방식, 같은 학교망 안에서만): GET {TUX_BASE_PATH}/ssh 를 WebSocket으로 올리면, 로그인했고 사용 중인 환경이 있는 회원에 한해
 jump host로 바이트를 그대로 넘긴다. 홈페이지 HTTPS(443)만 열리는 곳에서도 SSH로 접속할 수 있게 하는 길이다.
 SSH 암호화는 부원 PC와 학생 환경 사이에서 끝나므로, 이 서버와 홈페이지 서버는 내용을 볼 수 없다.
 """
@@ -31,6 +35,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import smtplib
 import socket
 import ssl
@@ -47,7 +52,69 @@ from members import open_members
 from service import Refused, Service
 
 log = logging.getLogger("tux-pvc")
-MAX_BODY = 16 * 1024
+MAX_BODY = 64 * 1024
+RELAY_WAIT, RELAY_IDLE = 15, 90                 # down이 기다리는 최대 시간, 이만큼 요청이 없으면 중계를 닫는다
+RELAY_UP_MAX, RELAY_DOWN_MAX = 32 * 1024, 32 * 1024   # 한 번에 오가는 양 (base64로 늘어도 웹 방화벽 한도 안)
+RELAY_BUFFER = 4 * 1024 * 1024                 # 부원이 받아 가지 않은 데이터를 이만큼까지만 쌓는다
+
+
+class Relay:
+    """HTTP 요청 방식 SSH 중계 하나. jump host와의 연결을 잡고, 받은 것을 부원이 가져갈 때까지 쌓아 둔다."""
+
+    def __init__(self, user_id, upstream):
+        self.user_id, self.up = user_id, upstream
+        self.buf, self.eof, self.closed = bytearray(), False, False
+        self.cond, self.seen = threading.Condition(), time.monotonic()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        try:
+            while True:
+                with self.cond:   # 부원이 가져가지 않으면 더 읽지 않는다 (jump host 쪽에서 기다리게 됨)
+                    self.cond.wait_for(lambda: len(self.buf) < RELAY_BUFFER or self.closed)
+                    if self.closed:
+                        return
+                data = self.up.recv(65536)
+                if not data:
+                    break
+                with self.cond:
+                    self.buf += data
+                    self.cond.notify_all()
+        except OSError:
+            pass
+        with self.cond:
+            self.eof = True
+            self.cond.notify_all()
+
+    def send(self, data):
+        self.seen = time.monotonic()
+        self.up.sendall(data)
+
+    def take(self, wait):
+        """받은 것을 돌려준다. 없으면 wait초까지 기다린다. (내용, 끝났는가)"""
+        self.seen = time.monotonic()
+        with self.cond:
+            self.cond.wait_for(lambda: self.buf or self.eof or self.closed, timeout=wait)
+            data = bytes(self.buf[:RELAY_DOWN_MAX])
+            del self.buf[:RELAY_DOWN_MAX]
+            self.cond.notify_all()
+            return data, (self.eof or self.closed) and not self.buf
+
+    def half_close(self):
+        try:
+            self.up.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+        try:
+            self.up.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.up.close()
 MAX_FAILS, LOCK_SECONDS = 5, 300   # 비밀번호를 5번 틀리면 5분 동안 그 학번의 로그인을 막는다
 TUNNELS_PER_USER, TUNNELS_TOTAL = 4, 64   # 동시에 열 수 있는 SSH 중계 수
 PING_SECONDS, IDLE_SECONDS = 30, 120      # 30초마다 ping, 120초 동안 아무것도 안 오면 끊는다
@@ -154,6 +221,69 @@ class App:
         self.public_url = public_url.rstrip("/")
         self.base = base_path.rstrip("/")
         self.fails, self.tunnels, self.lock = {}, {}, threading.Lock()
+        self.relays = {}
+        threading.Thread(target=self.reap, daemon=True).start()
+
+    def reap(self):
+        """요청이 끊긴 HTTP 중계를 닫는다 (부원 PC가 꺼지거나 네트워크가 끊긴 경우)."""
+        while True:
+            time.sleep(10)
+            now = time.monotonic()
+            for relay_id, relay in list(self.relays.items()):
+                if now - relay.seen > RELAY_IDLE:
+                    self.end_relay(relay_id)
+
+    def claim(self, member):
+        """중계를 하나 더 열어도 되는지 확인하고 센다. 끝나면 close_tunnel."""
+        if not self.service.has_active(member.id):
+            raise HttpError(403, "사용 중인 환경이 없습니다. 승인되어 '사용 중'이 된 뒤에 접속하세요")
+        with self.lock:
+            if sum(self.tunnels.values()) >= TUNNELS_TOTAL or self.tunnels.get(member.id, 0) >= TUNNELS_PER_USER:
+                raise HttpError(429, "동시에 열 수 있는 접속 수를 넘었습니다. 쓰지 않는 창을 닫으세요")
+            self.tunnels[member.id] = self.tunnels.get(member.id, 0) + 1
+
+    def open_relay(self, member):
+        self.claim(member)
+        try:
+            upstream = socket.create_connection(self.jump, timeout=10)
+        except OSError:
+            self.close_tunnel(member.id)
+            log.warning("jump host %s:%s에 연결하지 못함", *self.jump)
+            raise HttpError(503, "jump host에 연결할 수 없습니다. 관리자에게 알려 주세요") from None
+        upstream.settimeout(None)
+        relay_id = secrets.token_urlsafe(24)
+        self.relays[relay_id] = Relay(member.id, upstream)
+        log.info("SSH 중계 시작 (HTTP): %s", member.id)
+        return {"id": relay_id}
+
+    def end_relay(self, relay_id):
+        relay = self.relays.pop(relay_id, None)
+        if relay:
+            relay.close()
+            self.close_tunnel(relay.user_id)
+            log.info("SSH 중계 끝 (HTTP): %s", relay.user_id)
+
+    def use_relay(self, member, relay_id, action, data):
+        relay = self.relays.get(relay_id)
+        if not relay or relay.user_id != member.id:
+            return {"data": "", "end": True}   # 이미 끝났거나 남의 중계: 끝난 것으로 알린다
+        if action == "up":
+            try:
+                relay.send(base64.b64decode(text(data, "data", RELAY_UP_MAX * 2), validate=True))
+            except OSError:
+                self.end_relay(relay_id)
+                return {"end": True}
+            return {"end": False}
+        if action == "eof":
+            relay.half_close()
+            return {"end": False}
+        if action == "close":
+            self.end_relay(relay_id)
+            return {"end": True}
+        chunk, end = relay.take(RELAY_WAIT)   # down
+        if end:
+            self.end_relay(relay_id)
+        return {"data": base64.b64encode(chunk).decode(), "end": end}
 
     def local_path(self, path):
         """웹사이트에서 붙은 앞 경로(/pvc)를 뗀다."""
@@ -171,12 +301,7 @@ class App:
         member = self.members.find(user_id) if user_id else None
         if not member:
             raise HttpError(401, "로그인이 필요합니다 (tuxpvc login)")
-        if not self.service.has_active(member.id):
-            raise HttpError(403, "사용 중인 환경이 없습니다. 승인되어 '사용 중'이 된 뒤에 접속하세요")
-        with self.lock:
-            if sum(self.tunnels.values()) >= TUNNELS_TOTAL or self.tunnels.get(member.id, 0) >= TUNNELS_PER_USER:
-                raise HttpError(429, "동시에 열 수 있는 접속 수를 넘었습니다. 쓰지 않는 창을 닫으세요")
-            self.tunnels[member.id] = self.tunnels.get(member.id, 0) + 1
+        self.claim(member)
         return member.id
 
     def close_tunnel(self, user_id):
@@ -218,6 +343,11 @@ class App:
         if route == ("POST", "/logout"):
             self.service.close_session(token)
             return {"message": "로그아웃했습니다"}
+        if route == ("POST", "/ssh/open"):
+            return self.open_relay(member)
+        match = re.fullmatch(r"/ssh/([A-Za-z0-9_-]{32})/(up|down|eof|close)", path)
+        if method == "POST" and match:
+            return self.use_relay(member, match[1], match[2], data)
         if route == ("GET", "/options"):
             return self.service.options()
         if route == ("GET", "/requests"):

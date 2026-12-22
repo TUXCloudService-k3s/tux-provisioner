@@ -103,8 +103,14 @@ python tuxpvc.py admin delete 3 --reason "용도 외 사용"   # 만든 볼륨 �
 게이트웨이 포트포워딩이나 새 포트가 필요 없다.
 
 ```
-부원 PC ssh ─ProxyCommand─ tuxpvc.py proxy ─HTTPS 443 /pvc/ssh─▶ 홈페이지 nginx ═터널═▶ PVC 서버 ─▶ jump host ─▶ 학생 환경
+부원 PC ssh ─ProxyCommand─ tuxpvc.py proxy ─HTTPS 443 /pvc/ssh/*─▶ 홈페이지 nginx ═터널═▶ PVC 서버 ─▶ jump host ─▶ 학생 환경
 ```
+
+- 기본은 **HTTP 요청 방식**이다. `/ssh/open`으로 열고 `/ssh/<번호>/up`으로 보내고 `/ssh/<번호>/down`으로 받는다.
+  모두 JSON + base64이고, 받을 것이 없으면 서버가 최대 15초 기다렸다 답한다. 보내는 연결과 받는 연결이 따로라 키 입력이 바로 나간다.
+- 이렇게 한 이유: 학교 앞단 장비(`tux.cbnu.ac.kr` 공인 주소)가 WebSocket의 `Upgrade` 헤더를 빼고,
+  홈페이지 웹 방화벽은 JSON이 아닌 요청 본문을 막는다. 이 방식은 `location /pvc/` 블록만으로 동작한다.
+- WebSocket 방식(`/pvc/ssh`, `tuxpvc.py proxy --websocket`)도 남아 있다. 앞단 장비를 거치지 않는 곳에서만 쓴다.
 
 - PVC 서버는 로그인했고 '사용 중'인 환경이 있는 회원에게만 중계를 열고, 한 사람 4개·전체 64개까지 받는다.
 - 중계는 바이트만 넘긴다. SSH 암호화는 부원 PC와 학생 환경 사이에서 끝나므로 홈페이지 서버와 PVC 서버는 내용을 못 본다.

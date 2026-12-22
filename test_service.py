@@ -183,6 +183,37 @@ assert s.mine("b")[0]["message"] == "목적 불분명"
 refused(s.approve, second)
 refused(s.reject, first, "x")
 
+# 7-1. 관리자 강제 삭제: 만든 볼륨은 정상 절차로 지우고 '만료'로. 신청자는 곧바로 새로 신청할 수 있다
+s, c, t = setup()
+used = ask(s, "a", 10)["id"]
+s.approve(used)
+run(s)
+assert state(s, "a") == "active" and c.spaces == {"a": 10}
+assert "이미" in refused(ask, s, "a", 5)                                  # 지우기 전에는 두 번째 신청 거절
+s.force_delete(used, "용도 외 사용")
+assert state(s, "a") == "deleting" and s.listing()["used"] == 10   # 다 지워질 때까지 용량을 차지한다
+c.slow_delete = True
+run(s)
+assert state(s, "a") == "deleting"
+c.slow_delete = False
+run(s)
+assert state(s, "a") == "expired" and not c.spaces and s.mine("a")[0]["message"] == "관리자 삭제: 용도 외 사용"
+assert ("a", "[TUX Cloud] 관리자가 볼륨을 삭제했습니다") in subjects(s)
+assert ask(s, "a", 5)["state"] == "pending"                             # 다시 신청할 수 있다
+s.approve(s.mine("a")[0]["id"])
+s.force_delete(s.mine("a")[0]["id"], "x")                                # 만들기 전 승인 건: 바로 끝
+assert state(s, "a") == "rejected" and not c.spaces
+assert "반려하세요" in refused(s.force_delete, ask(s, "a", 1)["id"], "x")   # 대기 중은 반려를 쓴다
+refused(s.force_delete, 9999, "x")
+s.cancel("a")
+s.approve(ask(s, "a", 2)["id"])
+c.error = RuntimeError("끊김")
+s.tick()
+assert state(s, "a") == "creating"
+s.force_delete(s.mine("a")[0]["id"], "만드는 중 삭제")                    # 만드는 도중이어도 지운다
+run(s)
+assert state(s, "a") == "expired" and not c.spaces
+
 # 8. 만들다 오류: 정리하고 다시 만든다. 노드 자리 부족: 다음 갱신일 예약
 s, c, t = setup()
 s.approve(ask(s, "a", 10)["id"])
@@ -269,6 +300,7 @@ assert "로그인이 필요" in cli("status")   # 로그아웃한 토큰은 서�
 assert "(관리자)" in sign_in("boss", "boss-password")
 assert "kim" in cli("admin", "list") and "승인했습니다" in cli("admin", "approve", "1")
 run(s)
+assert "목록에 없는" in cli("admin", "delete", "999", "--reason", "x", "--yes")
 sign_in("kim", "kim-password")
 assert "같은 공유기 안에서: ssh -J" in cli("status") and "접속 (어디서나)" in cli("status") and "연장했습니다" in cli("extend")
 
@@ -306,7 +338,7 @@ assert "연장할 수 있는 볼륨이 없습니다" in play("6", "y", "", "9") 
 t.now += DAY
 assert "만료되었습니다" in play("4", "lee", "", "9", password="lee-password")
 cli("logout")
-screen = play("8", "boss", "", "9", "1", "", "10", "", "12", password="boss-password")
+screen = play("8", "boss", "", "9", "1", "", "10", "", "13", password="boss-password")
 assert "[관리자] 즉시 승인" in screen and "승인했습니다" in screen and "처리할 신청이 없습니다" in screen
 assert state(s, "lee") == "approved"
 for _ in range(5):
@@ -494,17 +526,36 @@ import urllib.request
 dl = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(App(s, members, "/pvc", public_url="https://club.example/pvc/")))
 threading.Thread(target=dl.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{dl.server_port}/pvc"
-got = urllib.request.urlopen(base + "/client").read()
+got = urllib.request.urlopen(base + "/client")
+assert not got.headers["Content-Type"].startswith(("text/plain", "text/html", "text/xml"))  # 웹 방화벽 응답 검사 대상이 아님
+got = got.read()
 assert got == Path(tuxpvc.__file__).read_bytes()
 sh = urllib.request.urlopen(base + "/install").read().decode()
 assert 'BASE="${TUXPVC_URL:-https://club.example/pvc}"' in sh and "__TUXPVC_URL__" not in sh
 ps = urllib.request.urlopen(base + "/install-windows")
-assert "charset=utf-8" in ps.headers["Content-Type"] and "https://club.example/pvc" in ps.read().decode()
+assert ps.headers["Content-Type"] == "text/x-powershell; charset=utf-8" and "https://club.example/pvc" in ps.read().decode()
 try:
     urllib.request.urlopen(base + "/server.py")
     raise SystemExit("다른 파일이 내려받아짐")
 except urllib.error.HTTPError as error:
     assert error.code == 401   # 목록에 없는 주소는 일반 API처럼 로그인을 요구할 뿐, 파일을 주지 않는다
 dl.shutdown()
+
+# 18. 관리자 강제 삭제를 HTTP와 CLI로: 일반 회원은 못 하고, 학번을 틀리게 입력하면 취소
+web3 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(App(s, members, "/pvc")))
+threading.Thread(target=web3.serve_forever, daemon=True).start()
+url3 = f"http://127.0.0.1:{web3.server_port}/pvc"
+kim_row = next(x for x in s.mine("kim") if x["state"] == "active")["id"]
+cli("login", "--url", url3, "--id", "kim", password="kim-password")
+assert "관리자만" in cli("admin", "delete", str(kim_row), "--reason", "x", "--yes")
+cli("login", "--url", url3, "--id", "boss", password="boss-password")
+tuxpvc.input = lambda prompt="": "wrong"
+assert "취소했습니다" in cli("admin", "delete", str(kim_row), "--reason", "규칙 위반")
+assert state(s, "kim") == "active"
+tuxpvc.input = lambda prompt="": "kim"
+assert "삭제합니다" in cli("admin", "delete", str(kim_row), "--reason", "규칙 위반")
+run(s)
+assert state(s, "kim") == "expired" and "kim" not in c.spaces
+web3.shutdown()
 
 print("모든 확인 통과")

@@ -3,7 +3,8 @@
 
 python tuxpvc.py 만 실행하면 메뉴가 나온다. 아래 명령을 바로 쓸 수도 있다.
 사용자: login, request, status, ssh, extend, cancel, logout
-관리자: admin list [--all], admin approve 번호, admin reject 번호 --reason "사유"
+관리자: admin list [--all], admin approve 번호, admin reject 번호 --reason "사유",
+        admin delete 번호 --reason "사유" (만든 볼륨을 강제로 지움)
 """
 import argparse
 import base64
@@ -404,6 +405,22 @@ def admin_reject(args):
     print(call(load_session(), "POST", f"/admin/requests/{args.number}/reject", {"reason": args.reason})["message"])
 
 
+def admin_delete(args):
+    """만든 볼륨을 강제로 지운다. 되돌릴 수 없으므로 학번을 다시 입력받는다 (--yes면 묻지 않음)."""
+    session = load_session()
+    items = call(session, "GET", "/admin/requests")["items"]
+    target = next((x for x in items if x["id"] == args.number), None)
+    if not target:
+        sys.exit("목록에 없는 신청 번호입니다")
+    if not args.yes:
+        print(f"삭제할 볼륨: [{target['id']}] {target['user_id']} {target['name']}  {target['storage']}GiB  "
+              f"({STATES.get(target['state'], target['state'])})")
+        print("환경과 볼륨의 자료가 모두 사라지고 되살릴 수 없습니다.")
+        if input("진행하려면 학번을 그대로 입력하세요: ").strip() != target["user_id"]:
+            sys.exit("취소했습니다. 아무것도 바꾸지 않았습니다")
+    print(call(session, "POST", f"/admin/requests/{args.number}/delete", {"reason": args.reason})["message"])
+
+
 # ---------- 메뉴 ----------
 INTRO = """
 ==================================================
@@ -446,9 +463,9 @@ def menu_cancel(args):
         cancel(args)
 
 
-def pick_request(question):
+def pick_request(question, states=("pending", "waiting")):
     items = call(load_session(), "GET", "/admin/requests")["items"]
-    items = [x for x in items if x["state"] in ("pending", "waiting")]
+    items = [x for x in items if x["state"] in states]
     if not items:
         print("처리할 신청이 없습니다")
         return None
@@ -469,6 +486,13 @@ def menu_reject(args):
         admin_reject(argparse.Namespace(number=number, reason=reason))
 
 
+def menu_delete(args):
+    number = pick_request("강제로 삭제할 볼륨", ("approved", "creating", "binding", "active"))
+    if number:
+        reason = ask("신청자에게 보낼 사유", lambda x: None if 0 < len(x) <= 300 else "1~300자로 입력하세요")
+        admin_delete(argparse.Namespace(number=number, reason=reason, yes=False))
+
+
 def menu():
     print(INTRO)
     while True:
@@ -482,7 +506,7 @@ def menu():
                  (menu_cancel, "신청 취소")]
         if session.get("admin"):
             items += [(admin_list, "[관리자] 신청 목록"), (menu_approve, "[관리자] 즉시 승인"),
-                      (menu_reject, "[관리자] 반려")]
+                      (menu_reject, "[관리자] 반려"), (menu_delete, "[관리자] 볼륨 강제 삭제")]
         items += [(logout, "로그아웃") if signed_in else (login, "로그인"), (None, "끝내기")]
         try:
             who = f"{session.get('name', '')}님" if signed_in else "로그인하지 않음"
@@ -555,6 +579,10 @@ def main(argv=None):
     p = add(admin, "reject", admin_reject, "즉시 반려")
     p.add_argument("number", type=int)
     p.add_argument("--reason", required=True, help="신청자에게 보낼 사유")
+    p = add(admin, "delete", admin_delete, "만든 볼륨을 강제로 삭제 (자료가 사라짐)")
+    p.add_argument("number", type=int)
+    p.add_argument("--reason", required=True, help="신청자에게 보낼 사유")
+    p.add_argument("--yes", action="store_true", help="학번을 다시 묻지 않고 삭제")
 
     args = parser.parse_args(argv)
     if args.command is None:

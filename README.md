@@ -94,6 +94,7 @@ python tuxpvc.py cancel
 python tuxpvc.py admin list   # --all: 끝난 신청까지
 python tuxpvc.py admin approve 3
 python tuxpvc.py admin reject 3 --reason "용도를 적어 주세요"
+python tuxpvc.py admin delete 3 --reason "용도 외 사용"   # 만든 볼륨 강제 삭제. 학번을 다시 입력받는다
 ```
 
 ## 어디서나 SSH 접속 (홈페이지 HTTPS 안으로 SSH 전달)
@@ -136,6 +137,8 @@ PVC 서버 환경 변수 `TUX_JUMP_INTERNAL`(기본 `jump-host.tux-dev.svc.clust
 - 만료 하루 전에 이메일을 보내고, 만료되면 환경과 자료를 바로 지운다.
 - 연장은 자료를 그대로 두고 7일 늘린다. 용량 예약이 하나라도 있으면 거절하고, 만료가 7일 넘게 남았으면 거절한다.
 - 한 사람에 하나만 신청하거나 쓸 수 있다.
+- 관리자가 강제 삭제하면 환경과 자료를 바로 지우고 신청을 '만료'로 바꾼다. 신청자는 곧바로 새로 신청할 수 있다.
+  `kubectl`로 공간만 지우면 신청 DB는 '사용 중'으로 남아 만료 전까지 새 신청이 거절되므로, 강제 삭제를 쓴다.
 
 ## 홈페이지 없이 시험
 

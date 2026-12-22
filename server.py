@@ -101,10 +101,13 @@ def ws_read(reader, masked):
 
 
 HERE = Path(__file__).resolve().parent
-DOWNLOADS = {   # 주소 → (파일, 형식). 로그인 없이 받는다. 설치 스크립트의 __TUXPVC_URL__ 자리에 바깥 주소를 넣는다
-    "/client": ("tuxpvc.py", "text/plain; charset=utf-8"),
-    "/install": ("install.sh", "text/plain; charset=utf-8"),
-    "/install-windows": ("install.ps1", "text/plain; charset=utf-8"),
+# 주소 → (파일, 형식). 로그인 없이 받는다. 설치 스크립트의 __TUXPVC_URL__ 자리에 바깥 주소를 넣는다.
+# 형식에 text/plain을 쓰지 않는다: 홈페이지 nginx의 ModSecurity가 text/plain·text/html·text/xml 응답의 내용을 검사하며
+# 16KB 근처에서 자르거나 쉘 스크립트를 502로 막는다. 아래 형식은 검사 대상이 아니고, charset으로 한글도 그대로 읽힌다.
+DOWNLOADS = {
+    "/client": ("tuxpvc.py", "text/x-python; charset=utf-8"),
+    "/install": ("install.sh", "text/x-shellscript; charset=utf-8"),
+    "/install-windows": ("install.ps1", "text/x-powershell; charset=utf-8"),
 }
 
 
@@ -235,12 +238,16 @@ class App:
                 raise HttpError(403, "관리자만 할 수 있습니다")
             if route in (("GET", "/admin/requests"), ("GET", "/admin/requests/all")):
                 return self.service.listing(everything=path.endswith("/all"))
-            match = re.fullmatch(r"/admin/requests/([0-9]{1,15})/(approve|reject)", path)
+            match = re.fullmatch(r"/admin/requests/([0-9]{1,15})/(approve|reject|delete)", path)
             if method == "POST" and match:
                 row_id = int(match[1])
                 log.info("관리자 %s: %s %s번", member.id, match[2], row_id)
                 if match[2] == "reject":
                     return self.service.reject(row_id, text(data, "reason", 300))
+                if match[2] == "delete":
+                    result = self.service.force_delete(row_id, text(data, "reason", 300))
+                    self.wake()   # 다음 차례를 기다리지 않고 바로 지운다
+                    return result
                 result = self.service.approve(row_id)
                 self.wake()   # 다음 차례를 기다리지 않고 바로 만든다
                 return result

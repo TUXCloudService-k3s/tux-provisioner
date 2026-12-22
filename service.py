@@ -253,6 +253,25 @@ class Service:
             self.mail(db, row, "신청이 반려되었습니다", f"사유: {reason}")
         return {"message": f"신청 {row_id}번을 반려했습니다"}
 
+    def force_delete(self, row_id, reason):
+        """관리자의 강제 삭제. 만든 환경은 작업자가 정상 절차(키 줄 → 공간)로 지우고 '만료'로 바꾼다.
+
+        아직 만들지 않은 승인 건은 바로 끝낸다. 끝나면 신청자는 곧바로 새로 신청할 수 있다.
+        대기·예약 중인 신청은 지울 것이 없으므로 반려를 쓴다.
+        """
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM volumes WHERE id = ?", (row_id,)).fetchone()
+            if not row or row["state"] not in ("approved", "creating", "binding", "active"):
+                raise Refused("삭제할 수 있는 볼륨이 아닙니다 (대기·예약 중인 신청은 반려하세요)")
+            note = f"관리자 삭제: {reason}"
+            if row["state"] == "approved":   # 아직 클러스터에 아무것도 없다
+                self.move(db, row_id, "approved", "rejected", message=note)
+            else:   # creating이면 작업자의 생성이 끝난 뒤 바로 지워진다 (_create가 상태를 못 바꾸고 _delete가 지운다)
+                self.move(db, row_id, row["state"], "deleting", message=note)
+            self.mail(db, row, "관리자가 볼륨을 삭제했습니다",
+                      f"사유: {reason}\n환경과 볼륨의 자료가 삭제되며 되살릴 수 없습니다.\n필요하면 새로 신청할 수 있습니다.")
+        return {"message": f"신청 {row_id}번({row['user_id']})을 삭제합니다. 잠시 뒤 '만료'로 바뀝니다"}
+
     # ---------- 작업자 ----------
     def tick(self):
         """할 일을 한 번 훑는다. 여러 번 불러도, 도중에 꺼졌다 켜져도 안전하다."""
@@ -306,7 +325,8 @@ class Service:
     def _delete(self, row):
         if self.cluster.delete(row["user_id"]):
             with self.tx() as db:
-                self.move(db, row["id"], "deleting", "expired", message="")
+                keep = row["message"] if row["message"].startswith("관리자 삭제") else ""   # 삭제 사유는 남긴다
+                self.move(db, row["id"], "deleting", "expired", message=keep)
 
     def _recover(self, row):
         """만드는 도중에 서버가 꺼졌던 신청. 사용자에게 알리기 전이므로 반쯤 만든 것을 지우고 다시 만든다."""

@@ -365,7 +365,7 @@ class Service:
             self.move(db, row["id"], "binding", "active", message="", expires_at=expires, reminded=0)
             self.mail(db, row, "볼륨이 준비되었습니다",
                       f"용량: {row['storage']}GiB\n만료: {show_time(expires)}\n"
-                      f"접속 (어디서나): python tuxpvc.py ssh\n같은 공유기 안에서는: {self.ssh(row)}\n\n"
+                      f"접속 (어디서나): tuxpvc ssh\n같은 공유기 안에서는: {self.ssh(row)}\n\n"
                       "더 쓰려면 만료 전에 tuxpvc extend 로 연장하세요. 만료되면 자료가 삭제됩니다.")
 
     def send_mails(self, send):

@@ -388,6 +388,23 @@ assert w.authenticate("2023001", "pw-2023001") is None         # 남의 학번�
 assert w.authenticate("chief", "pw-chief").admin                   # 홈페이지 ADMIN은 언제나 PVC 관리자
 plain = WebsiteMembers(w.url, w.path)                                # 목록 없이 다시 켠 서버
 assert not plain.find("2023001").admin and plain.find("2023004").admin   # 목록에서 빼면 바로 일반 회원, ADMIN은 그대로
+strict = WebsiteMembers(w.url, w.path, admins=["2023001"], site_admins=False)   # TUX_SITE_ADMINS=off
+assert strict.find("2023001").admin and not strict.find("2023004").admin    # 목록만 관리자, 홈페이지 ADMIN은 아님
+assert not strict.authenticate("chief", "pw-chief").admin                   # 다시 로그인해도 마찬가지
+from members import site_admins_setting
+import os
+os.environ.pop("TUX_SITE_ADMINS", None)
+assert site_admins_setting() is True                                # 기본값: 홈페이지 ADMIN도 관리자
+for value, expect in (("on", True), ("OFF", False), (" off ", False)):
+    os.environ["TUX_SITE_ADMINS"] = value
+    assert site_admins_setting() is expect
+os.environ["TUX_SITE_ADMINS"] = "no"
+try:
+    site_admins_setting()
+    raise SystemExit("잘못된 TUX_SITE_ADMINS 값을 받아들임")
+except ValueError:
+    pass
+del os.environ["TUX_SITE_ADMINS"]
 from members import admin_list
 assert admin_list(" 2022078019, 2023001 ,,2023002 2023003") == ["2022078019", "2023001", "2023002", "2023003"]
 try:

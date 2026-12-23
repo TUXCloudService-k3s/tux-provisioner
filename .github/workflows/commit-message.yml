@@ -1,0 +1,36 @@
+# 커밋 메시지가 조직 커밋 규칙(<종류>(<범위>): <요약>)을 따르는지 확인한다.
+# 규칙: .github-private/profile/README.md "커밋 규칙". 이미 올라간 커밋은 고치지 않는다 (알림만).
+name: commit message
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 새 커밋의 메시지 확인
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -n "$BASE" ]; then range="$BASE..$HEAD"
+          elif [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -q '^0*$' && git cat-file -e "$BEFORE" 2>/dev/null; then range="$BEFORE..$HEAD"
+          else range="$HEAD^!"; fi
+          pattern='^((feat|fix|perf|refactor|test|docs|chore|revert)(\([^()]+\))?: [^ ].*|Revert ".*")$'
+          bad=$(git log --no-merges --format='%s' "$range" | grep -Ev "$pattern" || true)
+          if [ -n "$bad" ]; then
+            echo "커밋 규칙에 맞지 않는 메시지:"; echo "$bad"
+            echo "형식: <종류>(<범위>): <요약>  종류: feat fix perf refactor test docs chore revert"
+            exit 1
+          fi
+          echo "모든 커밋 메시지가 규칙에 맞습니다 ($range)"

@@ -17,19 +17,20 @@ TUX Cloud에서 부원에게 **SSH로 접속하는 개인 작업 환경 + 저장
 ### 1. 설치 (Python 3.10 이상, OpenSSH 클라이언트 필요)
 
 ```bash
-curl -fsSL https://tux.cbnu.ac.kr/pvc/install | sh          # macOS · Linux · WSL
+# macOS · Linux · WSL
+curl -fsSL https://tux.cbnu.ac.kr/pvc/install | sh          
 ```
 ```powershell
-irm https://tux.cbnu.ac.kr/pvc/install-windows | iex        # Windows PowerShell
+# Windows PowerShell
+irm https://tux.cbnu.ac.kr/pvc/install-windows | iex        
 ```
-
-다시 실행하면 최신 버전으로 업데이트됩니다.
+재설치하면 최신 버전으로 업데이트됩니다.
 
 ### 2. 사용
 
-`tuxpvc`만 입력하면 메뉴가 나옵니다. 번호로 고르면 됩니다.
+설치한 위치에서 `tuxpvc`를 입력해 실행합니다.
 
-| 하고 싶은 것 | 명령 |
+| 기능 | 콘솔 명령 |
 |---|---|
 | 로그인 | `tuxpvc login` |
 | 남은 용량 보기 | `tuxpvc capacity` |
@@ -40,44 +41,33 @@ irm https://tux.cbnu.ac.kr/pvc/install-windows | iex        # Windows PowerShell
 
 ### 3. 파일 옮기기
 
-`tuxpvc ssh`를 한 번 실행하면 접속 설정이 만들어지고, 그다음부터 `scp`·`sftp`·`rsync`를 쓸 수 있습니다.
+`tuxpvc ssh`를 1번 이상 실행한 후 `scp`·`sftp`·`rsync`를 사용하여 할당받은 storage 내부로 파일을 송수신할 수 있습니다.
 
 ```bash
-scp -F ~/.config/tuxpvc/ssh_config ./data.csv tux-env:~/      # 올리기
+# 올리기
+scp -F ~/.config/tuxpvc/ssh_config ./data.csv tux-env:~/      
 ```
 ```bash
-scp -F ~/.config/tuxpvc/ssh_config tux-env:~/result.txt .     # 받기
+# 받기
+scp -F ~/.config/tuxpvc/ssh_config tux-env:~/result.txt .     
 ```
 ```bash
-tuxpvc ssh --print-config >> ~/.ssh/config                     # 등록하면 -F 없이, VS Code Remote-SSH로도 접속
+# 등록하면 -F 없이, VS Code Remote-SSH로도 접속 가능
+tuxpvc ssh --print-config >> ~/.ssh/config                     
 ```
 
 ### 4. 규칙
 
 - **승인:** 매주 월요일 09:00에 자동 승인 (관리자는 언제든 바로 승인 가능)
 - **기간:** 1주. 만료 하루 전 메일이 오고, 만료되면 **환경과 자료가 바로 삭제**됩니다
-- **연장:** 1주씩. 용량을 기다리는 사람이 있으면 연장할 수 없습니다
-- **용량 부족:** 대기로 두었다가 다음 월요일에 먼저 할당합니다
+- **연장:** 1주씩 연장. 큐에 사람이 있으면 연장할 수 없습니다
+- **용량 부족:** 큐에 두었다가 다음 월요일에 먼저 할당합니다
 - **한 사람에 하나**만 신청하거나 쓸 수 있습니다
 
 ---
 
-## 관리자용
-
-PVC 관리자 = **홈페이지 ADMIN 전원 + `TUX_ADMINS`에 넣은 학번**. 관리자로 로그인하면 메뉴에 관리 항목이 더해집니다.
-
-```bash
-tuxpvc admin list                                   # --all: 끝난 신청까지
-tuxpvc admin approve 3
-tuxpvc admin reject 3 --reason "용도를 적어 주세요"
-tuxpvc admin delete 3 --reason "용도 외 사용"        # 볼륨 강제 삭제 (학번을 다시 입력해 확인)
-```
-
-볼륨을 지울 때는 `kubectl` 대신 `admin delete`를 쓰세요. 신청 기록까지 정리되어 신청자가 곧바로 다시 신청할 수 있습니다.
-
----
-
 ## 운영
+AI 에이전트를 이용한 자동화 체계를 설계 중입니다.
 
 ### 배포
 

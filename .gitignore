@@ -5,5 +5,5 @@
 __pycache__/
 # macOS가 폴더마다 만드는 파일
 .DS_Store
+# trial.py가 만드는 시험용 DB와 설정
 trial-data/
-.venv/

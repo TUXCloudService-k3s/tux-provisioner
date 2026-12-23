@@ -462,7 +462,7 @@ def ssh_config(item, identity=None, program=None, path=None):
     return (f"Host tux-jump\n    HostName tux-jump\n    User jump\n    HostKeyAlias tux-jump\n"
             f"    ProxyCommand {quote(sys.executable)} {quote(script)} proxy\n    ServerAliveInterval 30\n{key}\n"
             f"Host tux-env\n    HostName {item['host']}\n    User {item['login']}\n"
-            f"    HostKeyAlias tux-{item['user_id']}\n    {hop}\n    ServerAliveInterval 30\n{key}")
+            f"    HostKeyAlias tux-{item['user_id']}-{item['id']}\n    {hop}\n    ServerAliveInterval 30\n{key}")
 
 
 def connect(args):

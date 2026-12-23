@@ -28,6 +28,52 @@ curl -fsSL https://tux.cbnu.ac.kr/pvc/install | sh
 irm https://tux.cbnu.ac.kr/pvc/install-windows | iex
 ```
 
+## SSH 키 준비
+
+환경에는 비밀번호 대신 SSH 키로 접속합니다. 신청하기 전에 내 PC에 키가 있어야 합니다.
+
+| 파일 | 역할 |
+|---|---|
+| `id_ed25519.pub` (공개키) | 신청할 때 서버에 등록합니다. 공개되어도 괜찮습니다. |
+| `id_ed25519` (개인키) | 접속할 때 내 PC에서 씁니다. **누구에게도 보내지 마세요.** |
+
+### 1. 이미 있는지 확인
+
+```bash
+# macOS · Linux · WSL
+ls ~/.ssh/*.pub
+```
+
+```powershell
+# Windows PowerShell
+dir "$env:USERPROFILE\.ssh\*.pub"
+```
+
+`id_ed25519.pub`이 나오면 새로 만들지 말고 그대로 쓰세요.
+
+### 2. 없으면 생성
+
+모든 운영체제에서 명령이 같습니다.
+
+```bash
+ssh-keygen -t ed25519
+```
+
+1. 저장 위치를 물으면 Enter를 눌러 기본 위치를 씁니다.
+2. passphrase는 개인키를 보호하는 암호입니다. 입력해도 화면에 보이지 않으며, 쓰지 않으려면 Enter를 두 번 누릅니다.
+
+`already exists. Overwrite (y/n)?`가 나오면 **`n`** 을 입력하고 기존 키를 쓰세요. 덮어쓰면 기존 키로 접속하던 곳에 접속할 수 없게 됩니다.
+
+### 3. 신청할 때 선택
+
+`tuxpvc request`를 실행하면 내 PC의 공개키 목록이 나옵니다. 사용할 키의 번호를 고르세요.
+
+> [!IMPORTANT]
+> - 서버에는 신청할 때 고른 공개키 하나만 등록됩니다. 나중에 키를 새로 만들어도 바뀌지 않습니다.
+> - Windows PowerShell과 WSL은 SSH 키를 따로 보관하므로, 신청한 쪽에서 접속하세요. 다른 쪽에서도 접속하려면 신청할 때 고른 키의 개인키를 그쪽 `.ssh` 폴더로 복사한 뒤 `tuxpvc ssh --identity 개인키경로`로 접속하세요.
+> - 키가 기본 위치에 없거나 기본 이름이 아니면 `tuxpvc ssh --identity 개인키경로`로 접속하세요.
+> `Permission denied (publickey)` 오류가 나면 신청할 때 고른 키로 접속하고 있는지 먼저 확인하세요.
+
 ## 그 밖의 명령
 
 ```bash

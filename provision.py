@@ -41,7 +41,7 @@ SIZES = {
     "small":  {"cpu": "500m", "memory": "2Gi"},
     "medium": {"cpu": "1",    "memory": "4Gi"},
 }
-# ponytail: 최댓값 20은 임시. Longhorn에 실제로 남은 양을 팀원에게 확인해 고친다 (계획서 12장)
+# 한 사람이 신청할 수 있는 최대 20GiB (2026-12-23 확정). 전체 120GiB(노드 디스크 150GiB × 0.8)를 최대치로 6명이 쓸 수 있다
 STORAGE_GIB = (1, 20)                              # 스토리지(GiB) 범위. AWS EBS처럼 크기와 따로 정수로 받는다
 STORAGE_CLASS = "longhorn"                         # 사용자 볼륨의 StorageClass (계획서 7장)
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"   # 틀은 코드 옆에 있다 (이미지에도 함께 들어감)

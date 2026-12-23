@@ -373,7 +373,7 @@ def poll_pump(session, inp, out):
         sender, read = Poller(session), getattr(inp, "read1", inp.read)
         try:
             while not done.is_set():
-                data = read(32 * 1024)
+                data = read(256 * 1024)
                 if not data:
                     sender.post(f"/ssh/{relay}/eof", {})
                     return

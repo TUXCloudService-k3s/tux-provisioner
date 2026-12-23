@@ -32,6 +32,9 @@ spec:
         app.kubernetes.io/name: workspace
     spec:
       automountServiceAccountToken: false   # 쿠버네티스 API 토큰을 넣지 않는다
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault   # 위험한 커널 요청(시스템 콜)을 막는 기본 목록. 쿠버네티스 기본값은 꺼져 있다
       initContainers:
       # 본 컨테이너보다 먼저 한 번 실행되고 끝난다. 볼륨이 비어 있을 때만 일을 한다 (tux-init의 표시 파일).
       - name: firstboot

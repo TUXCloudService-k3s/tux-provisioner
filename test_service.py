@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import re
 import tempfile
 import threading
 from datetime import datetime
@@ -583,7 +584,8 @@ tuxpvc.SESSION.write_text(json.dumps(session))
 printed = cli("ssh", "--print-config")
 assert "HostName ssh.u-dev-kim.svc.cluster.local" in printed and "ProxyJump tux-jump" in printed
 assert "proxy" in printed and "User rocky" in printed
-made = tuxpvc.ssh_config({"host": "h", "login": "u", "user_id": "kim"}, "~/k", "/usr/bin/ssh", Path("/a b%/cfg"))
+assert re.search(r"HostKeyAlias tux-kim-\d+\n", printed)  # 환경(신청 번호)마다 서버 키를 따로 기억한다
+made = tuxpvc.ssh_config({"host": "h", "login": "u", "user_id": "kim", "id": 7}, "~/k", "/usr/bin/ssh", Path("/a b%/cfg"))
 assert '-F "/a b%%/cfg" -W %h:%p tux-jump' in made and "IdentitiesOnly yes" in made and "ProxyJump" not in made
 web2.shutdown()
 dead.shutdown()

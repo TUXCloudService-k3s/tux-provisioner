@@ -369,21 +369,52 @@ def poll_pump(session, inp, out):
         sys.exit(f"오류: 서버에 연결할 수 없습니다 ({error})")
     done = threading.Event()
 
-    def upload():
-        sender, read = Poller(session), getattr(inp, "read1", inp.read)
+    # 읽는 쪽과 보내는 쪽을 나눈다. 서버 답을 기다리는 동안에도 ssh의 출력(파이프, 최대 64KB)을 계속 비워 두고,
+    # 보낼 때는 그동안 쌓인 것을 한 번에 최대 256KB씩 보낸다. 큰 파일을 올릴 때 왕복 한 번에 보내는 양이 늘어난다.
+    pending, cond = bytearray(), threading.Condition()
+    finished = []   # 입력이 끝나면 True 하나가 들어간다
+
+    def collect():
+        read = getattr(inp, "read1", inp.read)
         try:
             while not done.is_set():
                 data = read(256 * 1024)
-                if not data:
+                with cond:
+                    if not data:
+                        finished.append(True)
+                        cond.notify_all()
+                        return
+                    cond.wait_for(lambda: len(pending) < 4 * 1024 * 1024 or done.is_set())   # 너무 쌓이면 잠시 멈춘다
+                    pending.extend(data)
+                    cond.notify_all()
+        except (OSError, ValueError):
+            with cond:
+                finished.append(True)
+                cond.notify_all()
+
+    def upload():
+        sender = Poller(session)
+        try:
+            while not done.is_set():
+                with cond:
+                    cond.wait_for(lambda: pending or finished or done.is_set())
+                    data = bytes(pending[:256 * 1024])
+                    del pending[:256 * 1024]
+                    cond.notify_all()
+                if data:
+                    if sender.post(f"/ssh/{relay}/up", {"data": base64.b64encode(data).decode()})["end"]:
+                        return
+                elif finished:
                     sender.post(f"/ssh/{relay}/eof", {})
-                    return
-                if sender.post(f"/ssh/{relay}/up", {"data": base64.b64encode(data).decode()})["end"]:
                     return
         except (OSError, ValueError, SystemExit, http.client.HTTPException):
             done.set()
         finally:
+            with cond:
+                cond.notify_all()
             sender.close()
 
+    threading.Thread(target=collect, daemon=True).start()
     threading.Thread(target=upload, daemon=True).start()
     receiver = Poller(session)
     try:
@@ -398,6 +429,8 @@ def poll_pump(session, inp, out):
         pass
     finally:
         done.set()
+        with cond:
+            cond.notify_all()
         try:
             receiver.post(f"/ssh/{relay}/close", {})
         except (OSError, ValueError, SystemExit, http.client.HTTPException):

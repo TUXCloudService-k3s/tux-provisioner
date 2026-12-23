@@ -135,7 +135,9 @@ rsync -avz ./project tux-env:~/   # 바뀐 파일만 동기화 (macOS · Linux �
 </details>
 
 > [!NOTE]
-> 환경을 새로 할당받으면 주소가 바뀝니다. ssh 기본 설정에 등록했다면 `~/.ssh/config`에서 예전 `Host tux-jump`, `Host tux-env` 부분을 지우고 다시 등록하세요.
+> 환경을 새로 할당받으면 주소와 서버 키가 바뀝니다. ssh 기본 설정에 등록했다면 `~/.ssh/config`에서 예전 `Host tux-jump`, `Host tux-env` 부분을 지우고 다시 등록하세요.
+>
+> `REMOTE HOST IDENTIFICATION HAS CHANGED` 경고가 나오면 CLI를 다시 설치하세요(설치 명령 그대로). 예전 CLI가 남긴 키는 `ssh-keygen -f ~/.ssh/known_hosts -R 'tux-학번'`으로 지웁니다.
 
 ## 이용 규칙
 

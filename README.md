@@ -42,15 +42,25 @@ irm https://tux.cbnu.ac.kr/pvc/install-windows | iex
 
 `tuxpvc ssh`를 한 번 실행하면 접속 설정이 만들어지고, 그다음부터 `scp`·`sftp`로 파일을 주고받을 수 있습니다.
 
-```bash
 # macOS · Linux · WSL
-scp -F ~/.config/tuxpvc/ssh_config ./data.csv tux-env:~/      # 올리기
-scp -F ~/.config/tuxpvc/ssh_config tux-env:~/result.txt .     # 받기
+
+```bash
+# 올리기
+scp -F ~/.config/tuxpvc/ssh_config ./data.csv tux-env:~/      
+```
+```bash
+# 받기
+scp -F ~/.config/tuxpvc/ssh_config tux-env:~/result.txt .     
+```
+# Windows PowerShell
+
+```powershell
+# 올리기
+scp -F "$env:USERPROFILE\.config\tuxpvc\ssh_config" .\data.csv tux-env:~/     
 ```
 ```powershell
-# Windows PowerShell
-scp -F "$env:USERPROFILE\.config\tuxpvc\ssh_config" .\data.csv tux-env:~/     # 올리기
-scp -F "$env:USERPROFILE\.config\tuxpvc\ssh_config" tux-env:~/result.txt .    # 받기
+# 받기
+scp -F "$env:USERPROFILE\.config\tuxpvc\ssh_config" tux-env:~/result.txt .    
 ```
 
 ### (선택) ssh 기본 설정에 등록하기

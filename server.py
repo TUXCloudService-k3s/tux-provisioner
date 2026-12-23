@@ -52,9 +52,9 @@ from members import open_members
 from service import Refused, Service
 
 log = logging.getLogger("tux-pvc")
-MAX_BODY = 64 * 1024
+MAX_BODY = 512 * 1024
 RELAY_WAIT, RELAY_IDLE = 15, 90                 # down이 기다리는 최대 시간, 이만큼 요청이 없으면 중계를 닫는다
-RELAY_UP_MAX, RELAY_DOWN_MAX = 32 * 1024, 32 * 1024   # 한 번에 오가는 양 (base64로 늘어도 웹 방화벽 한도 안)
+RELAY_UP_MAX, RELAY_DOWN_MAX = 256 * 1024, 256 * 1024   # 한 번에 오가는 양. 홈페이지 nginx가 /pvc/ssh/에서 웹 방화벽 검사를 끈다
 RELAY_BUFFER = 4 * 1024 * 1024                 # 부원이 받아 가지 않은 데이터를 이만큼까지만 쌓는다
 
 

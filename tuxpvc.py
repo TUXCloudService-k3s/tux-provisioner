@@ -267,7 +267,7 @@ def open_tunnel(session):
                 reason = f"서버가 {code}로 답했습니다"
             sock.close()
             if code == 401:
-                raise LoginNeeded(f"{reason}. 먼저 python tuxpvc.py login 을 실행하세요")
+                raise LoginNeeded(f"{reason}. 먼저 tuxpvc login 을 실행하세요")
             sys.exit(f"오류: {reason}")
         expected = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
         if headers.get("sec-websocket-accept") != expected:
@@ -495,7 +495,7 @@ def show(item, person=False):
     if item["message"]:
         print(f"     안내: {item['message']}")
     if item["ssh"] and not person:
-        print("     접속 (어디서나): python tuxpvc.py ssh")
+        print("     접속 (어디서나): tuxpvc ssh")
         print(f"     같은 공유기 안에서: {item['ssh']}")
 
 

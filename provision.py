@@ -25,7 +25,7 @@ from kubernetes.utils import parse_quantity
 # 이미지를 새로 만들면 여기의 커밋 번호를 바꾼다.
 IMAGES = {
     "ubuntu-26.04": {
-        "image": "ghcr.io/tuxcloudservice-k3s/ubuntu-26.04:6751cb6f10a81b965957ba3577d32f5145a69b5d",
+        "image": "ghcr.io/tuxcloudservice-k3s/ubuntu-26.04:c8c1a75674d712518c9843086d277e82de6ca473",
         "user": "ubuntu",
     },
     "rocky-10": {

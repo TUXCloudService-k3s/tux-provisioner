@@ -44,7 +44,11 @@ irm https://tux.cbnu.ac.kr/pvc/install-windows | iex        # Windows PowerShell
 
 ```bash
 scp -F ~/.config/tuxpvc/ssh_config ./data.csv tux-env:~/      # 올리기
+```
+```bash
 scp -F ~/.config/tuxpvc/ssh_config tux-env:~/result.txt .     # 받기
+```
+```bash
 tuxpvc ssh --print-config >> ~/.ssh/config                     # 등록하면 -F 없이, VS Code Remote-SSH로도 접속
 ```
 

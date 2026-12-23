@@ -3,8 +3,38 @@
 TUX Cloud 부원에게 **SSH로 접속하는 개인 작업 환경과 저장 공간(PVC)** 을 1주 단위로 빌려주는 프로그램입니다.
 CLI(`tuxpvc`)로 신청하면 main 서버가 승인·생성·만료를 자동으로 처리합니다.
 
-```
-부원 PC (tuxpvc) ──HTTPS──▶ 홈페이지 /pvc ══터널══▶ main: tux-provisioner ──▶ K3s (학생 환경 + Longhorn PVC)
+```mermaid
+flowchart LR
+    PC["💻 <b>부원 PC</b><br/>tuxpvc"]
+    WEB["🌐 <b>홈페이지</b><br/>/pvc"]
+
+    subgraph MAIN["🖥️ main"]
+        PROV["⚙️ <b>tux-provisioner</b>"]
+    end
+
+    subgraph K3S["☸️ K3s"]
+        direction TB
+        ENV["📦 <b>학생 환경</b>"]
+        PVC[("💾 <b>Longhorn PVC</b>")]
+        ENV --- PVC
+    end
+
+    PC -->|HTTPS| WEB
+    WEB ==>|터널| PROV
+    PROV --> K3S
+
+    classDef client fill:#E3F2FD,stroke:#1E88E5,color:#0D47A1
+    classDef web fill:#E8F5E9,stroke:#43A047,color:#1B5E20
+    classDef prov fill:#FFF3E0,stroke:#FB8C00,color:#7A3E00
+    classDef k8s fill:#EDE7F6,stroke:#7E57C2,color:#4527A0
+
+    class PC client
+    class WEB web
+    class PROV prov
+    class ENV,PVC k8s
+
+    style MAIN fill:transparent,stroke:#FB8C00,stroke-dasharray:5 5
+    style K3S fill:transparent,stroke:#7E57C2,stroke-dasharray:5 5
 ```
 
 - 로그인은 **동아리 홈페이지 계정**(학번·비밀번호)을 그대로 씁니다.
